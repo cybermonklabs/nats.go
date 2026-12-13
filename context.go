@@ -105,7 +105,7 @@ func (nc *Conn) oldRequestWithContext(ctx context.Context, subj string, hdr, dat
 	nc.mu.Unlock()
 	defer s.Unsubscribe()
 
-	err = nc.publishContext(ctx, subj, inbox, false, hdr, data)
+	err = nc.publishContext(ctx, subj, inbox, false, hdr, data, false)
 	if err != nil {
 		return nil, err
 	}
@@ -193,12 +193,18 @@ func (nc *Conn) FlushWithContext(ctx context.Context) error {
 		return ErrNoDeadlineContext
 	}
 
-	nc.mu.Lock()
+	if err := nc.lockRequest(ctx); err != nil {
+		return err
+	}
 	if nc.isClosed() {
 		nc.mu.Unlock()
 		return ErrConnectionClosed
 	}
 	if err := nc.flushUnsubscribes(); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		nc.mu.Unlock()
 		return err
 	}

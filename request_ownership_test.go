@@ -28,7 +28,7 @@ func ownershipConn(t *testing.T) *Conn {
 	t.Helper()
 	nc := &Conn{Opts: GetDefaultOptions(), status: CONNECTED,
 		info: ServerInfo{Headers: true, MaxPayload: 16},
-		bw: &natsWriter{w: io.Discard, limit: 1 << 20}}
+		bw:   &natsWriter{w: io.Discard, limit: 1 << 20}}
 	nc.setup()
 	t.Cleanup(func() {
 		nc.mu.Lock()

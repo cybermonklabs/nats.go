@@ -107,39 +107,42 @@ const (
 
 // Errors
 var (
-	ErrConnectionClosed              = errors.New("nats: connection closed")
-	ErrConnectionDraining            = errors.New("nats: connection draining")
-	ErrDrainTimeout                  = errors.New("nats: draining connection timed out")
-	ErrConnectionReconnecting        = errors.New("nats: connection reconnecting")
-	ErrSecureConnRequired            = errors.New("nats: secure connection required")
-	ErrSecureConnWanted              = errors.New("nats: secure connection not available")
-	ErrBadSubscription               = errors.New("nats: invalid subscription")
-	ErrTypeSubscription              = errors.New("nats: invalid subscription type")
-	ErrBadSubject                    = errors.New("nats: invalid subject")
-	ErrBadQueueName                  = errors.New("nats: invalid queue name")
-	ErrSlowConsumer                  = errors.New("nats: slow consumer, messages dropped")
-	ErrTimeout                       = errors.New("nats: timeout")
-	ErrBadTimeout                    = errors.New("nats: timeout invalid")
-	ErrAuthorization                 = errors.New("nats: authorization violation")
-	ErrAuthExpired                   = errors.New("nats: authentication expired")
-	ErrAuthRevoked                   = errors.New("nats: authentication revoked")
-	ErrPermissionViolation           = errors.New("nats: permissions violation")
-	ErrAccountAuthExpired            = errors.New("nats: account authentication expired")
-	ErrNoServers                     = errors.New("nats: no servers available for connection")
-	ErrJsonParse                     = errors.New("nats: connect message, json parse error")
-	ErrChanArg                       = errors.New("nats: argument needs to be a channel type")
-	ErrMaxPayload                    = errors.New("nats: maximum payload exceeded")
-	ErrMaxMessages                   = errors.New("nats: maximum messages delivered")
-	ErrSyncSubRequired               = errors.New("nats: illegal call on an async subscription")
-	ErrMultipleTLSConfigs            = errors.New("nats: multiple tls.Configs not allowed")
-	ErrClientCertOrRootCAsRequired   = errors.New("nats: at least one of certCB or rootCAsCB must be set")
-	ErrNoInfoReceived                = errors.New("nats: protocol exception, INFO not received")
-	ErrReconnectBufExceeded          = errors.New("nats: outbound buffer limit exceeded")
-	ErrInvalidConnection             = errors.New("nats: invalid connection")
-	ErrInvalidMsg                    = errors.New("nats: invalid message or message nil")
-	ErrInvalidArg                    = errors.New("nats: invalid argument")
-	ErrInvalidContext                = errors.New("nats: invalid context")
-	ErrNoDeadlineContext             = errors.New("nats: context requires a deadline")
+	ErrConnectionClosed            = errors.New("nats: connection closed")
+	ErrConnectionDraining          = errors.New("nats: connection draining")
+	ErrDrainTimeout                = errors.New("nats: draining connection timed out")
+	ErrConnectionReconnecting      = errors.New("nats: connection reconnecting")
+	ErrSecureConnRequired          = errors.New("nats: secure connection required")
+	ErrSecureConnWanted            = errors.New("nats: secure connection not available")
+	ErrBadSubscription             = errors.New("nats: invalid subscription")
+	ErrTypeSubscription            = errors.New("nats: invalid subscription type")
+	ErrBadSubject                  = errors.New("nats: invalid subject")
+	ErrBadQueueName                = errors.New("nats: invalid queue name")
+	ErrSlowConsumer                = errors.New("nats: slow consumer, messages dropped")
+	ErrTimeout                     = errors.New("nats: timeout")
+	ErrBadTimeout                  = errors.New("nats: timeout invalid")
+	ErrAuthorization               = errors.New("nats: authorization violation")
+	ErrAuthExpired                 = errors.New("nats: authentication expired")
+	ErrAuthRevoked                 = errors.New("nats: authentication revoked")
+	ErrPermissionViolation         = errors.New("nats: permissions violation")
+	ErrAccountAuthExpired          = errors.New("nats: account authentication expired")
+	ErrNoServers                   = errors.New("nats: no servers available for connection")
+	ErrJsonParse                   = errors.New("nats: connect message, json parse error")
+	ErrChanArg                     = errors.New("nats: argument needs to be a channel type")
+	ErrMaxPayload                  = errors.New("nats: maximum payload exceeded")
+	ErrMaxMessages                 = errors.New("nats: maximum messages delivered")
+	ErrSyncSubRequired             = errors.New("nats: illegal call on an async subscription")
+	ErrMultipleTLSConfigs          = errors.New("nats: multiple tls.Configs not allowed")
+	ErrClientCertOrRootCAsRequired = errors.New("nats: at least one of certCB or rootCAsCB must be set")
+	ErrNoInfoReceived              = errors.New("nats: protocol exception, INFO not received")
+	ErrReconnectBufExceeded        = errors.New("nats: outbound buffer limit exceeded")
+	ErrInvalidConnection           = errors.New("nats: invalid connection")
+	ErrInvalidMsg                  = errors.New("nats: invalid message or message nil")
+	ErrInvalidArg                  = errors.New("nats: invalid argument")
+	ErrInvalidContext              = errors.New("nats: invalid context")
+	ErrNoDeadlineContext           = errors.New("nats: context requires a deadline")
+	// ErrPublishNotSent distinguishes pre-publication cancellation from a native
+	// write error with the same context cause after bytes may have left.
+	ErrPublishNotSent                = errors.New("nats: context ended before publication")
 	ErrNoEchoNotSupported            = errors.New("nats: no echo option not supported by this server")
 	ErrClientIDNotSupported          = errors.New("nats: client ID not supported by this server")
 	ErrUserButNoSigCB                = errors.New("nats: user callback defined without a signature handler")
@@ -674,30 +677,34 @@ type Conn struct {
 	// cannot race registration or reconnect re-keying. No I/O runs under it.
 	// Nested locking remains mu -> subsMu -> sub.mu; respMu and statusMu
 	// never acquire mu.
-	ssid          int64
-	subsMu        sync.RWMutex
-	subs          map[int64]*Subscription
-	subInserts    int
-	subsStatus    Status
-	unsubHead     *pendingUnsubscribe
-	unsubTail     *pendingUnsubscribe
-	unsubFlight   *pendingUnsubscribe
+	ssid            int64
+	subsMu          sync.RWMutex
+	subs            map[int64]*Subscription
+	subInserts      int
+	subsStatus      Status
+	unsubHead       *pendingUnsubscribe
+	unsubTail       *pendingUnsubscribe
+	unsubFlight     *pendingUnsubscribe
 	unsubFlightTail *pendingUnsubscribe
-	ach           *asyncCallbacksHandler
-	pongs         []chan struct{}
-	scratch       [scratchSize]byte
-	status        Status
-	statusMu      sync.Mutex
-	statusInserts int
-	statListeners map[Status]statusListenerSet
-	initc         bool // true if the connection is performing the initial connect
-	err           error
-	ps            *parseState
-	ptmr          *time.Timer
-	pout          int
-	ar            bool // abort reconnect
-	rqch          chan struct{}
-	ws            bool // true if a websocket connection
+	ach             *asyncCallbacksHandler
+	flushMu         sync.Mutex
+	pongs           []pongWaiter
+	pongTail        pongGap
+	contextMu       sync.Mutex
+	contextSubs     *subscriptionContextOwner
+	scratch         [scratchSize]byte
+	status          Status
+	statusMu        sync.Mutex
+	statusInserts   int
+	statListeners   map[Status]statusListenerSet
+	initc           bool // true if the connection is performing the initial connect
+	err             error
+	ps              *parseState
+	ptmr            *time.Timer
+	pout            int
+	ar              bool // abort reconnect
+	rqch            chan struct{}
+	ws              bool // true if a websocket connection
 
 	// Response dispatch and terminal ownership never wait for transport I/O.
 	respMu        sync.Mutex
@@ -740,7 +747,8 @@ type natsWriter struct {
 // example several goroutines may call NextMsg on the same Subscription.
 // Each message is delivered to only one of the callers.
 type Subscription struct {
-	mu sync.Mutex
+	mu            sync.Mutex
+	unsubscribeMu sync.Mutex
 
 	// Key under which this subscription is registered in conn.subs.
 	// Protected by conn.subsMu, not by the mutex above.
@@ -2921,7 +2929,9 @@ func (nc *Conn) setup() {
 	nc.subs = make(map[int64]*Subscription)
 	nc.subInserts = 0
 	nc.subsStatus = nc.status
-	nc.pongs = make([]chan struct{}, 0, 8)
+	nc.flushMu.Lock()
+	nc.pongs, nc.pongTail = nil, pongGap{}
+	nc.flushMu.Unlock()
 
 	nc.fch = make(chan struct{}, flushChanSize)
 	nc.rqch = make(chan struct{})
@@ -4318,10 +4328,16 @@ func (nc *Conn) processPong() {
 	var ch chan struct{}
 
 	nc.mu.Lock()
+	nc.flushMu.Lock()
 	if len(nc.pongs) > 0 {
-		ch = nc.pongs[0]
-		nc.pongs = append(nc.pongs[:0], nc.pongs[1:]...)
+		if !nc.pongs[0].before.take() {
+			ch = nc.pongs[0].ch
+			nc.removePongAt(0)
+		}
+	} else {
+		nc.pongTail.take()
 	}
+	nc.flushMu.Unlock()
 	nc.pout = 0
 	nc.mu.Unlock()
 	if ch != nil {
@@ -4745,10 +4761,10 @@ func validateSubject(subj string) error {
 // Sends a protocol data message by queuing into the bufio writer
 // and kicking the flush go routine. These writes should be protected.
 func (nc *Conn) publish(subj, reply string, validateReply bool, hdr, data []byte) error {
-	return nc.publishContext(context.Background(), subj, reply, validateReply, hdr, data)
+	return nc.publishContext(context.Background(), subj, reply, validateReply, hdr, data, false)
 }
 
-func (nc *Conn) publishContext(ctx context.Context, subj, reply string, validateReply bool, hdr, data []byte) error {
+func (nc *Conn) publishContext(ctx context.Context, subj, reply string, validateReply bool, hdr, data []byte, reportUnsent bool) error {
 	if nc == nil {
 		return ErrInvalidConnection
 	}
@@ -4765,6 +4781,9 @@ func (nc *Conn) publishContext(ctx context.Context, subj, reply string, validate
 		return ErrBadSubject
 	}
 	if err := nc.lockRequest(ctx); err != nil {
+		if reportUnsent {
+			return publishNotSent{cause: err}
+		}
 		return err
 	}
 
@@ -4804,6 +4823,9 @@ func (nc *Conn) publishContext(ctx context.Context, subj, reply string, validate
 	}
 	if err := ctx.Err(); err != nil {
 		nc.mu.Unlock()
+		if reportUnsent {
+			return publishNotSent{cause: err}
+		}
 		return err
 	}
 
@@ -4942,7 +4964,7 @@ func (nc *Conn) createNewRequestAndSendContext(ctx context.Context, subj string,
 	nc.respMu.Unlock()
 	nc.mu.Unlock()
 
-	if err := nc.publishContext(ctx, subj, respInbox, false, hdr, data); err != nil {
+	if err := nc.publishContext(ctx, subj, respInbox, false, hdr, data, false); err != nil {
 		nc.cancelResponse(token, mch)
 		return nil, token, err
 	}
@@ -5565,20 +5587,63 @@ func (s *Subscription) changeSubStatus(status SubStatus) {
 // create the consumer with AddConsumer and bind to this consumer (using
 // the nats.Bind() option).
 func (s *Subscription) Unsubscribe() error {
+	return s.unsubscribe(true)
+}
+
+func (s *Subscription) unsubscribe(joinContext bool) error {
 	if s == nil {
 		return ErrBadSubscription
 	}
 	s.mu.Lock()
+	// Async closed handlers do not run inside local detach. Synchronous ones
+	// may reenter Unsubscribe, so they cannot share this completion join.
+	joinable := s.jsi != nil && s.typ == AsyncSubscription
+	s.mu.Unlock()
+	if joinable {
+		s.unsubscribeMu.Lock()
+	}
+	s.mu.Lock()
 	conn := s.conn
 	closed := s.closed
-	dc := s.jsi != nil && s.jsi.dc
+	jsi := s.jsi
+	dc := jsi != nil && jsi.dc
 	s.mu.Unlock()
+	var err error
 	if conn == nil {
-		return ErrConnectionClosed
+		err = ErrConnectionClosed
+	} else {
+		err = conn.detachSubscription(s, closed)
+		if err == nil && dc {
+			err = s.deleteConsumer()
+		}
 	}
-	err := conn.detachSubscription(s, closed)
-	if err == nil && dc {
-		err = s.deleteConsumer()
+	if joinable {
+		s.unsubscribeMu.Unlock()
+	}
+	if joinable {
+		s.mu.Lock()
+		detached := s.closed
+		s.mu.Unlock()
+		if detached {
+			jsi.resetWorkers.Wait()
+		}
+	}
+	if joinContext && joinable {
+		s.mu.Lock()
+		var stop func() bool
+		var done chan struct{}
+		var owner *subscriptionContextOwner
+		if s.closed && s.jsi != nil {
+			stop, done = s.jsi.contextStop, s.jsi.contextDone
+			owner = s.jsi.contextOwner
+		}
+		s.mu.Unlock()
+		if stop != nil {
+			if stop() {
+				s.finishContext(owner)
+			}
+			<-done
+		}
 	}
 	return err
 }
@@ -6128,19 +6193,22 @@ func (m *Msg) RespondMsg(msg *Msg) error {
 	return nc.PublishMsg(msg)
 }
 
-// FIXME: This is a hack
-// removeFlushEntry is needed when we need to discard queued up responses
-// for our pings as part of a flush call. This happens when we have a flush
-// call outstanding and we call close.
+// A canceled flush must release its waiter even during transport I/O.
 func (nc *Conn) removeFlushEntry(ch chan struct{}) bool {
-	nc.mu.Lock()
-	defer nc.mu.Unlock()
-	if nc.pongs == nil {
+	nc.flushMu.Lock()
+	defer nc.flushMu.Unlock()
+	if ch == nil {
 		return false
 	}
-	for i, c := range nc.pongs {
-		if c == ch {
-			nc.pongs[i] = nil
+	for i := range nc.pongs {
+		if nc.pongs[i].ch == ch {
+			gap := &nc.pongTail
+			if i+1 < len(nc.pongs) {
+				gap = &nc.pongs[i+1].before
+			}
+			gap.add(&nc.pongs[i].before)
+			gap.increment()
+			nc.removePongAt(i)
 			return true
 		}
 	}
@@ -6152,7 +6220,14 @@ func (nc *Conn) sendPing(ch chan struct{}) error {
 	nc.subsMu.RLock()
 	ownedCleanup := nc.unsubFlight != nil
 	nc.subsMu.RUnlock()
-	nc.pongs = append(nc.pongs, ch)
+	nc.flushMu.Lock()
+	if ch == nil {
+		nc.pongTail.increment()
+	} else {
+		nc.pongs = append(nc.pongs, pongWaiter{ch: ch, before: nc.pongTail})
+		nc.pongTail = pongGap{}
+	}
+	nc.flushMu.Unlock()
 	err := nc.bw.appendString(pingProto)
 	if err == nil {
 		err = nc.bw.flush()
@@ -6160,7 +6235,7 @@ func (nc *Conn) sendPing(ch chan struct{}) error {
 	// A failed cleanup write cannot certify removal of server interest.
 	// Keep ordinary PING error handling with the existing connection policy.
 	if err != nil && ownedCleanup {
-		nc.pongs[len(nc.pongs)-1] = nil
+		nc.removeFlushEntry(ch)
 		return err
 	}
 	return nil
@@ -6208,19 +6283,34 @@ func (nc *Conn) processPingTimer() {
 
 // FlushTimeout allows a Flush operation to have an associated timeout.
 func (nc *Conn) FlushTimeout(timeout time.Duration) (err error) {
+	return nc.FlushTimeoutWithContext(context.Background(), timeout)
+}
+
+// FlushTimeoutWithContext permits cancellation during setup and the reply wait.
+// The flush timeout still starts after acquiring the transport lock.
+func (nc *Conn) FlushTimeoutWithContext(ctx context.Context, timeout time.Duration) (err error) {
 	if nc == nil {
 		return ErrInvalidConnection
+	}
+	if ctx == nil {
+		return ErrInvalidContext
 	}
 	if timeout <= 0 {
 		return ErrBadTimeout
 	}
 
-	nc.mu.Lock()
+	if err := nc.lockRequest(ctx); err != nil {
+		return err
+	}
 	if nc.isClosed() {
 		nc.mu.Unlock()
 		return ErrConnectionClosed
 	}
 	if err := nc.flushUnsubscribes(); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		nc.mu.Unlock()
 		return err
 	}
@@ -6246,6 +6336,8 @@ func (nc *Conn) FlushTimeout(timeout time.Duration) (err error) {
 		}
 	case <-t.C:
 		err = ErrTimeout
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
 
 	if err != nil {
@@ -6338,13 +6430,13 @@ func (nc *Conn) resendSubscriptions() error {
 // This will clear any pending flush calls and release pending calls.
 // Lock is assumed to be held by the caller.
 func (nc *Conn) clearPendingFlushCalls() {
+	nc.flushMu.Lock()
+	defer nc.flushMu.Unlock()
 	// Clear any queued pongs, e.g. pending flush calls.
-	for _, ch := range nc.pongs {
-		if ch != nil {
-			close(ch)
-		}
+	for _, waiter := range nc.pongs {
+		close(waiter.ch)
 	}
-	nc.pongs = nil
+	nc.pongs, nc.pongTail = nil, pongGap{}
 }
 
 func (nc *Conn) clearPendingRequestCalls() {

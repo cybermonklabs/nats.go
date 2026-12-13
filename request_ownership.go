@@ -16,6 +16,7 @@ package nats
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"time"
 )
 
@@ -251,9 +252,17 @@ func (nc *Conn) releaseAllSubscriptions() {
 	}
 }
 
+type publishNotSent struct{ cause error }
+
+func (e publishNotSent) Error() string        { return e.cause.Error() }
+func (e publishNotSent) Unwrap() error        { return e.cause }
+func (e publishNotSent) Is(target error) bool { return target == ErrPublishNotSent }
+
 // PublishMsgWithContext is PublishMsg with cancellation while waiting to start
 // its transport write. An in-progress write retains the connection's write
 // timeout and is not abandoned to a worker that could publish after return.
+// Cancellation before publication also wraps ErrPublishNotSent; native write
+// errors do not, even when the native error is a context error.
 func (nc *Conn) PublishMsgWithContext(ctx context.Context, msg *Msg) error {
 	if msg == nil {
 		return ErrInvalidMsg
@@ -265,7 +274,7 @@ func (nc *Conn) PublishMsgWithContext(ctx context.Context, msg *Msg) error {
 	if err != nil {
 		return err
 	}
-	return nc.publishContext(ctx, msg.Subject, msg.Reply, msg.Reply != _EMPTY_, hdr, msg.Data)
+	return nc.publishContext(ctx, msg.Subject, msg.Reply, msg.Reply != _EMPTY_, hdr, msg.Data, true)
 }
 
 // SubscribeSyncWithContext is SubscribeSync with cancellation of setup alone.
@@ -314,4 +323,185 @@ func (nc *Conn) subscribeContext(ctx context.Context, subject, queue string, cb 
 	}
 	defer nc.mu.Unlock()
 	return nc.subscribeLockedContext(ctx, subject, queue, cb, ch, errCh, isSync, js)
+}
+
+// ConnectionState is one transport-ordered observation of the connection.
+type ConnectionState struct {
+	Status     Status
+	Reconnects uint64
+	MaxPayload int64
+	LastError  error
+}
+
+// ConnectionStateWithContext waits for the transport lock without leaving a
+// reader behind when ctx ends. It performs no transport I/O.
+func (nc *Conn) ConnectionStateWithContext(ctx context.Context) (ConnectionState, error) {
+	if ctx == nil {
+		return ConnectionState{}, ErrInvalidContext
+	}
+	if nc == nil {
+		return ConnectionState{}, ErrInvalidConnection
+	}
+	if err := nc.lockRequest(ctx); err != nil {
+		return ConnectionState{}, err
+	}
+	defer nc.mu.Unlock()
+	return ConnectionState{Status: nc.status, Reconnects: nc.Reconnects,
+		MaxPayload: nc.info.MaxPayload, LastError: nc.err}, nil
+}
+
+type subscriptionContextOwner struct {
+	ctx  context.Context
+	done chan struct{}
+	next *subscriptionContextOwner
+}
+
+func (nc *Conn) finishSubscriptionContext(owner *subscriptionContextOwner) {
+	nc.contextMu.Lock()
+	defer nc.contextMu.Unlock()
+	for at := &nc.contextSubs; *at != nil; at = &(*at).next {
+		if *at == owner {
+			*at = owner.next
+			owner.next = nil
+			close(owner.done)
+			return
+		}
+	}
+}
+
+// A later JS subscription cannot accumulate a history of canceled watches
+// whose context actions still own consumer deletion.
+func (nc *Conn) waitSubscriptionCleanup(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		nc.contextMu.Lock()
+		var done <-chan struct{}
+		for owner := nc.contextSubs; owner != nil; owner = owner.next {
+			if owner.ctx.Err() != nil {
+				done = owner.done
+				break
+			}
+		}
+		nc.contextMu.Unlock()
+		if done == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+		}
+	}
+}
+
+// PONGs carry no token, so canceling a waiter cannot discard its wire position.
+// Inline debt avoids allocating per canceled PING; higher words preserve carries.
+type pongGap struct {
+	small uint64
+	high  []uint64
+}
+
+type pongWaiter struct {
+	ch     chan struct{}
+	before pongGap
+}
+
+func (g *pongGap) extend(n int) {
+	if n <= len(g.high) {
+		return
+	}
+	if n > cap(g.high) {
+		// A merge can carry into one more word; avoid copying twice.
+		fresh := make([]uint64, n, n+1)
+		copy(fresh, g.high)
+		g.high = fresh
+		return
+	}
+	old := len(g.high)
+	g.high = g.high[:n]
+	clear(g.high[old:])
+}
+
+func (g *pongGap) compact() {
+	for len(g.high) > 0 && g.high[len(g.high)-1] == 0 {
+		g.high = g.high[:len(g.high)-1]
+	}
+	if len(g.high) == 0 {
+		g.high = nil
+	} else if cap(g.high)-len(g.high) > len(g.high) {
+		fresh := make([]uint64, len(g.high))
+		copy(fresh, g.high)
+		g.high = fresh
+	}
+}
+
+func (g *pongGap) increment() {
+	g.small++
+	if g.small != 0 {
+		return
+	}
+	for i := range g.high {
+		g.high[i]++
+		if g.high[i] != 0 {
+			return
+		}
+	}
+	n := len(g.high)
+	g.extend(n + 1)
+	g.high[n] = 1
+}
+
+func (g *pongGap) add(other *pongGap) {
+	low, carry := bits.Add64(g.small, other.small, 0)
+	g.small = low
+	n := max(len(g.high), len(other.high))
+	g.extend(n)
+	for i := range n {
+		var word uint64
+		if i < len(other.high) {
+			word = other.high[i]
+		}
+		g.high[i], carry = bits.Add64(g.high[i], word, carry)
+	}
+	if carry != 0 {
+		g.extend(n + 1)
+		g.high[n] = carry
+	}
+	g.compact()
+}
+
+func (g *pongGap) take() bool {
+	if g.small != 0 {
+		g.small--
+		return true
+	}
+	if len(g.high) == 0 {
+		return false
+	}
+	g.small = ^uint64(0)
+	for i := range g.high {
+		word := g.high[i]
+		g.high[i]--
+		if word != 0 {
+			break
+		}
+	}
+	g.compact()
+	return true
+}
+
+func (nc *Conn) removePongAt(i int) {
+	copy(nc.pongs[i:], nc.pongs[i+1:])
+	last := len(nc.pongs) - 1
+	nc.pongs[last] = pongWaiter{}
+	nc.pongs = nc.pongs[:last]
+	if last == 0 {
+		nc.pongs = nil
+	} else if cap(nc.pongs)-last > last {
+		fresh := make([]pongWaiter, last)
+		copy(fresh, nc.pongs)
+		nc.pongs = fresh
+	}
 }
