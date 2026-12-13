@@ -16,6 +16,7 @@ package nats
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -669,22 +670,26 @@ type Conn struct {
 	br      *natsReader
 	fch     chan struct{}
 	info    ServerInfo
-	// subsMu protects subs, ssid and the sid of every Subscription in subs,
-	// so that a subscription and the id it is registered under always stay
-	// in sync.
-	//
-	// The lock ordering for a connection is nc.mu -> nc.subsMu -> sub.mu:
-	// each of these may be acquired while holding any of the ones to its
-	// left, and none of them may be acquired while holding one to its
-	// right.
+	// Local subscription ownership and deferred SIDs share subsMu so a detach
+	// cannot race registration or reconnect re-keying. No I/O runs under it.
+	// Nested locking remains mu -> subsMu -> sub.mu; respMu and statusMu
+	// never acquire mu.
 	ssid          int64
 	subsMu        sync.RWMutex
 	subs          map[int64]*Subscription
+	subInserts    int
+	subsStatus    Status
+	unsubHead     *pendingUnsubscribe
+	unsubTail     *pendingUnsubscribe
+	unsubFlight   *pendingUnsubscribe
+	unsubFlightTail *pendingUnsubscribe
 	ach           *asyncCallbacksHandler
 	pongs         []chan struct{}
 	scratch       [scratchSize]byte
 	status        Status
-	statListeners map[Status]map[chan Status]struct{}
+	statusMu      sync.Mutex
+	statusInserts int
+	statListeners map[Status]statusListenerSet
 	initc         bool // true if the connection is performing the initial connect
 	err           error
 	ps            *parseState
@@ -694,13 +699,16 @@ type Conn struct {
 	rqch          chan struct{}
 	ws            bool // true if a websocket connection
 
-	// New style response handler
-	respSub       string               // The wildcard subject
-	respSubPrefix string               // the wildcard prefix including trailing .
-	respSubLen    int                  // the length of the wildcard prefix excluding trailing .
-	respMux       *Subscription        // A single response subscription
-	respMap       map[string]chan *Msg // Request map for the response msg channels
-	respRand      *rand.Rand           // Used for generating suffix
+	// Response dispatch and terminal ownership never wait for transport I/O.
+	respMu        sync.Mutex
+	respSub       string
+	respSubPrefix string
+	respSubLen    int
+	respMux       *Subscription
+	respMap       map[string]chan *Msg
+	respInserts   int
+	respClosed    bool
+	respRand      *rand.Rand
 
 	// Msg filters for testing.
 	// Protected by subsMu
@@ -720,6 +728,7 @@ type natsWriter struct {
 	bufs    []byte
 	limit   int
 	pending *bytes.Buffer
+	owner   *Conn
 	plimit  int
 	// Error of a partial write that caused conn to be closed.
 	partialWriteErr error
@@ -2326,6 +2335,7 @@ func (nc *Conn) newReaderWriter() {
 		off: -1,
 	}
 	nc.bw = &natsWriter{
+		owner:  nc,
 		limit:  nc.Opts.WriteBufferSize,
 		plimit: nc.Opts.ReconnectBufSize,
 	}
@@ -2394,6 +2404,9 @@ func (w *natsWriter) flush() error {
 		w.conn.Close()
 	}
 	w.bufs = w.bufs[:0]
+	if w.owner != nil {
+		w.owner.completeUnsubscribes(err)
+	}
 	return err
 }
 
@@ -2902,11 +2915,19 @@ func (nc *Conn) RemoteAccount() string {
 
 // Low level setup for structs, etc
 func (nc *Conn) setup() {
+	nc.respMu.Lock()
+	nc.respClosed = false
+	nc.respMu.Unlock()
 	nc.subs = make(map[int64]*Subscription)
+	nc.subInserts = 0
+	nc.subsStatus = nc.status
 	nc.pongs = make([]chan struct{}, 0, 8)
 
 	nc.fch = make(chan struct{}, flushChanSize)
 	nc.rqch = make(chan struct{})
+	if nc.bw != nil {
+		nc.bw.owner = nc
+	}
 
 	// Setup scratch outbound buffer for PUB/HPUB
 	pub := nc.scratch[:len(_HPUB_P_)]
@@ -3123,6 +3144,7 @@ func (nc *Conn) processExpectedInfo() error {
 // and kicking the flush Go routine.  These writes are protected.
 func (nc *Conn) sendProto(proto string) {
 	nc.mu.Lock()
+	nc.flushUnsubscribes()
 	nc.bw.appendString(proto)
 	nc.kickFlusher()
 	nc.mu.Unlock()
@@ -3348,7 +3370,9 @@ func parseControl(line string, c *control) {
 // flushReconnectPendingItems will push the pending items that were
 // gathered while we were in a RECONNECTING state to the socket.
 func (nc *Conn) flushReconnectPendingItems() error {
-	return nc.bw.flushPendingBuffer()
+	err := nc.bw.flushPendingBuffer()
+	nc.completeUnsubscribes(err)
+	return err
 }
 
 // Stops the ping timer if set.
@@ -3596,11 +3620,9 @@ func (nc *Conn) doReconnect(err error, forceReconnect bool) {
 		cur.didConnect = true
 		cur.Reconnects = 0
 
-		// Send existing subscription state
-		nc.resendSubscriptions()
-
-		// Now send off and clear pending buffer
-		nc.err = nc.flushReconnectPendingItems()
+		if nc.err = nc.resendSubscriptions(); nc.err == nil {
+			nc.err = nc.flushReconnectPendingItems()
+		}
 		if nc.err != nil {
 			nc.changeConnStatus(RECONNECTING)
 			// Stop the ping timer (if set)
@@ -3822,6 +3844,7 @@ func (nc *Conn) waitForMsgs(s *Subscription) {
 		m := s.pHead
 		if m != nil {
 			s.pHead = m.next
+			m.next = nil
 			if s.pHead == nil {
 				s.pTail = nil
 			}
@@ -3862,9 +3885,7 @@ func (nc *Conn) waitForMsgs(s *Subscription) {
 		}
 		// If we have hit the max for delivered msgs, remove sub.
 		if max > 0 && delivered >= max {
-			nc.mu.Lock()
 			nc.removeSub(s)
-			nc.mu.Unlock()
 			break
 		}
 	}
@@ -3882,6 +3903,7 @@ func (nc *Conn) waitForMsgs(s *Subscription) {
 	}
 	// Now check for pDone
 	done := s.pDone
+	s.pDone, s.pTail = nil, nil
 	s.mu.Unlock()
 
 	if done != nil {
@@ -4108,9 +4130,7 @@ func (nc *Conn) processMsg(data []byte) {
 		sub.mu.Lock()
 		if sub.delivered >= sub.max {
 			sub.mu.Unlock()
-			nc.mu.Lock()
 			nc.removeSub(sub)
-			nc.mu.Unlock()
 		} else {
 			sub.mu.Unlock()
 		}
@@ -4251,6 +4271,19 @@ func (nc *Conn) flusher() {
 		if !nc.isConnected() || nc.isConnecting() || conn != nc.conn {
 			nc.mu.Unlock()
 			return
+		}
+		if err := nc.flushUnsubscribes(); err != nil {
+			nc.err = err
+			if asyncErrorCB := nc.Opts.AsyncErrorCB; asyncErrorCB != nil {
+				nc.ach.push(func() { asyncErrorCB(nc, nil, err) })
+			}
+			if nc.Opts.ReconnectOnFlusherError {
+				nc.mu.Unlock()
+				if shouldClose := nc.processOpErr(err, true); shouldClose {
+					nc.close(CLOSED, true, nil)
+				}
+				return
+			}
 		}
 		if bw.buffered() > 0 {
 			if err := bw.flush(); err != nil {
@@ -4712,6 +4745,10 @@ func validateSubject(subj string) error {
 // Sends a protocol data message by queuing into the bufio writer
 // and kicking the flush go routine. These writes should be protected.
 func (nc *Conn) publish(subj, reply string, validateReply bool, hdr, data []byte) error {
+	return nc.publishContext(context.Background(), subj, reply, validateReply, hdr, data)
+}
+
+func (nc *Conn) publishContext(ctx context.Context, subj, reply string, validateReply bool, hdr, data []byte) error {
 	if nc == nil {
 		return ErrInvalidConnection
 	}
@@ -4727,7 +4764,9 @@ func (nc *Conn) publish(subj, reply string, validateReply bool, hdr, data []byte
 	} else if subj == _EMPTY_ {
 		return ErrBadSubject
 	}
-	nc.mu.Lock()
+	if err := nc.lockRequest(ctx); err != nil {
+		return err
+	}
 
 	// Check if headers attempted to be sent to server that does not support them.
 	if len(hdr) > 0 && !nc.info.Headers {
@@ -4758,6 +4797,14 @@ func (nc *Conn) publish(subj, reply string, validateReply bool, hdr, data []byte
 	if nc.bw.atLimitIfUsingPending() {
 		nc.mu.Unlock()
 		return ErrReconnectBufExceeded
+	}
+	if err := nc.flushUnsubscribes(); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		nc.mu.Unlock()
+		return err
 	}
 
 	var mh []byte
@@ -4830,33 +4877,25 @@ func (nc *Conn) publish(subj, reply string, validateReply bool, hdr, data []byte
 // the appropriate channel based on the last token and place
 // the message on the channel if possible.
 func (nc *Conn) respHandler(m *Msg) {
-	nc.mu.Lock()
-
-	// Just return if closed.
-	if nc.isClosed() {
-		nc.mu.Unlock()
+	nc.respMu.Lock()
+	if nc.respClosed {
+		nc.respMu.Unlock()
 		return
 	}
-
 	var mch chan *Msg
-
-	// Grab mch
 	rt := nc.respToken(m.Subject)
 	if rt != _EMPTY_ {
 		mch = nc.respMap[rt]
-		// Delete the key regardless, one response only.
-		delete(nc.respMap, rt)
+		nc.respMap = registryRemove(nc.respMap, &nc.respInserts, rt)
 	} else if len(nc.respMap) == 1 {
-		// If the server has rewritten the subject, the response token (rt)
-		// will not match (could be the case with JetStream). If that is the
-		// case and there is a single entry, use that.
+		// Rewritten subjects carry no token; retain the single-waiter rule.
 		for k, v := range nc.respMap {
 			mch = v
-			delete(nc.respMap, k)
+			nc.respMap = registryRemove(nc.respMap, &nc.respInserts, k)
 			break
 		}
 	}
-	nc.mu.Unlock()
+	nc.respMu.Unlock()
 
 	// Don't block, let Request timeout instead, mch is
 	// buffered and we should delete the key before a
@@ -4870,30 +4909,43 @@ func (nc *Conn) respHandler(m *Msg) {
 
 // Helper to setup and send new request style requests. Return the chan to receive the response.
 func (nc *Conn) createNewRequestAndSend(subj string, hdr, data []byte) (chan *Msg, string, error) {
-	nc.mu.Lock()
-	// Create new literal Inbox and map to a chan msg.
-	mch := make(chan *Msg, RequestChanLen)
+	return nc.createNewRequestAndSendContext(context.Background(), subj, hdr, data)
+}
+
+func (nc *Conn) createNewRequestAndSendContext(ctx context.Context, subj string, hdr, data []byte) (chan *Msg, string, error) {
+	if err := nc.lockRequest(ctx); err != nil {
+		return nil, _EMPTY_, err
+	}
+	nc.respMu.Lock()
 	respInbox := nc.newRespInbox()
 	token := respInbox[nc.respSubLen:]
-
-	nc.respMap[token] = mch
+	nc.respMu.Unlock()
 	if nc.respMux == nil {
-		// Create the response subscription we will use for all new style responses.
-		// This will be on an _INBOX with an additional terminal token. The subscription
-		// will be on a wildcard.
-		s, err := nc.subscribeLocked(nc.respSub, _EMPTY_, nc.respHandler, nil, nil, false, nil)
+		s, err := nc.subscribeLockedContext(ctx, nc.respSub, _EMPTY_, nc.respHandler, nil, nil, false, nil)
 		if err != nil {
 			nc.mu.Unlock()
 			return nil, token, err
 		}
 		nc.respMux = s
 	}
-	nc.mu.Unlock()
-
-	if err := nc.publish(subj, respInbox, false, hdr, data); err != nil {
+	if err := ctx.Err(); err != nil {
+		nc.mu.Unlock()
 		return nil, token, err
 	}
+	mch := make(chan *Msg, RequestChanLen)
+	nc.respMu.Lock()
+	for nc.respMap[token] != nil {
+		respInbox = nc.newRespInbox()
+		token = respInbox[nc.respSubLen:]
+	}
+	nc.respMap = registryInsert(nc.respMap, &nc.respInserts, token, mch)
+	nc.respMu.Unlock()
+	nc.mu.Unlock()
 
+	if err := nc.publishContext(ctx, subj, respInbox, false, hdr, data); err != nil {
+		nc.cancelResponse(token, mch)
+		return nil, token, err
+	}
 	return mch, token, nil
 }
 
@@ -4918,10 +4970,7 @@ func (nc *Conn) Request(subj string, data []byte, timeout time.Duration) (*Msg, 
 }
 
 func (nc *Conn) useOldRequestStyle() bool {
-	nc.mu.RLock()
-	r := nc.Opts.UseOldRequestStyle
-	nc.mu.RUnlock()
-	return r
+	return nc.Opts.UseOldRequestStyle
 }
 
 func (nc *Conn) request(subj string, hdr, data []byte, timeout time.Duration) (*Msg, error) {
@@ -4950,6 +4999,7 @@ func (nc *Conn) newRequest(subj string, hdr, data []byte, timeout time.Duration)
 	if err != nil {
 		return nil, err
 	}
+	defer nc.cancelResponse(token, mch)
 
 	t := globalTimerPool.Get(timeout)
 	defer globalTimerPool.Put(t)
@@ -4960,15 +5010,9 @@ func (nc *Conn) newRequest(subj string, hdr, data []byte, timeout time.Duration)
 	select {
 	case msg, ok = <-mch:
 		if !ok {
-			if nc.IsClosed() {
-				return nil, ErrConnectionClosed
-			}
-			return nil, ErrDisconnected
+			return nil, nc.responseClosedError()
 		}
 	case <-t.C:
-		nc.mu.Lock()
-		delete(nc.respMap, token)
-		nc.mu.Unlock()
 		return nil, ErrTimeout
 	}
 
@@ -5037,7 +5081,6 @@ func (nc *Conn) initNewResp() {
 	nc.respSubPrefix = fmt.Sprintf("%s.", nc.NewInbox())
 	nc.respSubLen = len(nc.respSubPrefix)
 	nc.respSub = fmt.Sprintf("%s*", nc.respSubPrefix)
-	nc.respMap = make(map[string]chan *Msg)
 	nc.respRand = rand.New(rand.NewSource(time.Now().UnixNano()))
 }
 
@@ -5045,7 +5088,7 @@ func (nc *Conn) initNewResp() {
 // that will trigger the mux subscription handler.
 // Lock should be held.
 func (nc *Conn) newRespInbox() string {
-	if nc.respMap == nil {
+	if nc.respSubPrefix == _EMPTY_ {
 		nc.initNewResp()
 	}
 
@@ -5064,9 +5107,9 @@ func (nc *Conn) newRespInbox() string {
 
 // NewRespInbox is the new format used for _INBOX.
 func (nc *Conn) NewRespInbox() string {
-	nc.mu.Lock()
+	nc.respMu.Lock()
 	s := nc.newRespInbox()
-	nc.mu.Unlock()
+	nc.respMu.Unlock()
 	return s
 }
 
@@ -5186,6 +5229,10 @@ func (nc *Conn) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, errCh
 }
 
 func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg, errCh chan (error), isSync bool, js *jsSub) (*Subscription, error) {
+	return nc.subscribeLockedContext(context.Background(), subj, queue, cb, ch, errCh, isSync, js)
+}
+
+func (nc *Conn) subscribeLockedContext(ctx context.Context, subj, queue string, cb MsgHandler, ch chan *Msg, errCh chan (error), isSync bool, js *jsSub) (*Subscription, error) {
 	if nc == nil {
 		return nil, ErrInvalidConnection
 	}
@@ -5206,6 +5253,12 @@ func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg,
 
 	if cb == nil && ch == nil {
 		return nil, ErrBadSubscription
+	}
+	if err := nc.flushUnsubscribes(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	sub := &Subscription{
@@ -5243,7 +5296,7 @@ func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg,
 	nc.ssid++
 	sid := nc.ssid
 	sub.sid = sid
-	nc.subs[sid] = sub
+	nc.subs = registryInsert(nc.subs, &nc.subInserts, sid, sub)
 	nc.subsMu.Unlock()
 
 	// Let's start the go routine now that it is fully setup and registered.
@@ -5269,18 +5322,43 @@ func (nc *Conn) NumSubscriptions() int {
 	return len(nc.subs)
 }
 
-// Lock for nc should be held here upon entry
 func (nc *Conn) removeSub(s *Subscription) {
 	nc.subsMu.Lock()
-	delete(nc.subs, s.sid)
+	if nc.subs[s.sid] != s {
+		nc.subsMu.Unlock()
+		return
+	}
+	nc.subs = registryRemove(nc.subs, &nc.subInserts, s.sid)
 	nc.subsMu.Unlock()
+	nc.releaseSubscription(s)
+}
+
+func (nc *Conn) releaseSubscription(s *Subscription) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Release callers on NextMsg for SyncSubscription only
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	if s.mch != nil && s.typ == SyncSubscription {
 		close(s.mch)
 	}
 	s.mch = nil
+	s.mcb = nil
+	var head, tail *Msg
+	for m := s.pHead; m != nil; {
+		next := m.next
+		m.next = nil
+		if m.barrier != nil {
+			if tail == nil {
+				head = m
+			} else {
+				tail.next = m
+			}
+			tail = m
+		}
+		m = next
+	}
+	s.pHead, s.pTail = head, tail
 
 	// If JS subscription then stop HB timer.
 	if jsi := s.jsi; jsi != nil {
@@ -5294,17 +5372,26 @@ func (nc *Conn) removeSub(s *Subscription) {
 		}
 	}
 
+	var done func(string)
 	if s.typ != AsyncSubscription {
-		done := s.pDone
-		if done != nil {
-			done(s.Subject)
-		}
+		done, s.pDone = s.pDone, nil
+	}
+	var cancel func()
+	if s.jsi != nil {
+		cancel, s.jsi.cancel = s.jsi.cancel, nil
 	}
 	// Mark as invalid
 	s.closed = true
 	s.changeSubStatus(SubscriptionClosed)
 	if s.pCond != nil {
 		s.pCond.Broadcast()
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		done(s.Subject)
 	}
 }
 
@@ -5465,6 +5552,9 @@ func (s *Subscription) changeSubStatus(status SubStatus) {
 }
 
 // Unsubscribe will remove interest in the given subject.
+// Local interest is removed before this call returns; an already running callback
+// may finish. Server-interest removal is queued on the connection, and Flush
+// waits for the server to process that removal.
 //
 // For a JetStream subscription, if the library has created the JetStream
 // consumer, it will send a DeleteConsumer request to the server (if the
@@ -5483,16 +5573,10 @@ func (s *Subscription) Unsubscribe() error {
 	closed := s.closed
 	dc := s.jsi != nil && s.jsi.dc
 	s.mu.Unlock()
-	if conn == nil || conn.IsClosed() {
+	if conn == nil {
 		return ErrConnectionClosed
 	}
-	if closed {
-		return ErrBadSubscription
-	}
-	if conn.IsDraining() {
-		return ErrConnectionDraining
-	}
-	err := conn.unsubscribe(s, 0, false)
+	err := conn.detachSubscription(s, closed)
 	if err == nil && dc {
 		err = s.deleteConsumer()
 	}
@@ -5537,9 +5621,7 @@ func (nc *Conn) checkDrained(sub *Subscription) {
 		sub.mu.Unlock()
 
 		if conn == nil || closed || pMsgs == 0 {
-			nc.mu.Lock()
 			nc.removeSub(sub)
-			nc.mu.Unlock()
 			if dc {
 				if err := sub.deleteConsumer(); err != nil {
 					nc.mu.Lock()
@@ -5870,9 +5952,7 @@ func (s *Subscription) processNextMsgDelivered(msg *Msg) error {
 		}
 		// Remove subscription if we have reached max.
 		if delivered == max {
-			nc.mu.Lock()
 			nc.removeSub(s)
-			nc.mu.Unlock()
 		}
 	}
 	if len(msg.Data) == 0 && msg.Header.Get(statusHdr) == noResponders {
@@ -6068,11 +6148,22 @@ func (nc *Conn) removeFlushEntry(ch chan struct{}) bool {
 }
 
 // The lock must be held entering this function.
-func (nc *Conn) sendPing(ch chan struct{}) {
+func (nc *Conn) sendPing(ch chan struct{}) error {
+	nc.subsMu.RLock()
+	ownedCleanup := nc.unsubFlight != nil
+	nc.subsMu.RUnlock()
 	nc.pongs = append(nc.pongs, ch)
-	nc.bw.appendString(pingProto)
-	// Flush in place.
-	nc.bw.flush()
+	err := nc.bw.appendString(pingProto)
+	if err == nil {
+		err = nc.bw.flush()
+	}
+	// A failed cleanup write cannot certify removal of server interest.
+	// Keep ordinary PING error handling with the existing connection policy.
+	if err != nil && ownedCleanup {
+		nc.pongs[len(nc.pongs)-1] = nil
+		return err
+	}
+	return nil
 }
 
 // This will fire periodically and send a client origin
@@ -6096,7 +6187,21 @@ func (nc *Conn) processPingTimer() {
 		return
 	}
 
-	nc.sendPing(nil)
+	if err := nc.flushUnsubscribes(); err != nil {
+		nc.err = err
+		if asyncErrorCB := nc.Opts.AsyncErrorCB; asyncErrorCB != nil {
+			nc.ach.push(func() { asyncErrorCB(nc, nil, err) })
+		}
+		nc.ptmr.Reset(nc.Opts.PingInterval)
+		nc.mu.Unlock()
+		return
+	}
+	if err := nc.sendPing(nil); err != nil {
+		nc.err = err
+		if asyncErrorCB := nc.Opts.AsyncErrorCB; asyncErrorCB != nil {
+			nc.ach.push(func() { asyncErrorCB(nc, nil, err) })
+		}
+	}
 	nc.ptmr.Reset(nc.Opts.PingInterval)
 	nc.mu.Unlock()
 }
@@ -6115,6 +6220,10 @@ func (nc *Conn) FlushTimeout(timeout time.Duration) (err error) {
 		nc.mu.Unlock()
 		return ErrConnectionClosed
 	}
+	if err := nc.flushUnsubscribes(); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
 	t := globalTimerPool.Get(timeout)
 	defer globalTimerPool.Put(t)
 
@@ -6122,7 +6231,10 @@ func (nc *Conn) FlushTimeout(timeout time.Duration) (err error) {
 	// in processPong() if this code here times out just when
 	// PONG was received.
 	ch := make(chan struct{}, 1)
-	nc.sendPing(ch)
+	if err := nc.sendPing(ch); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
 	nc.mu.Unlock()
 
 	select {
@@ -6176,7 +6288,7 @@ func (nc *Conn) Buffered() (int, error) {
 
 // resendSubscriptions will send our subscription state back to the
 // server. Used in reconnects
-func (nc *Conn) resendSubscriptions() {
+func (nc *Conn) resendSubscriptions() error {
 	// Since we are going to send protocols to the server, we don't want to
 	// be holding the subsMu lock (which is used in processMsg). So copy
 	// the subscriptions in a temporary map, keyed by sid as nc.subs is.
@@ -6185,7 +6297,17 @@ func (nc *Conn) resendSubscriptions() {
 	nc.subsMu.RUnlock()
 	for sid, s := range subs {
 		adjustedMax := uint64(0)
+		nc.subsMu.RLock()
+		registered := nc.subs[sid] == s
+		nc.subsMu.RUnlock()
+		if !registered {
+			continue
+		}
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			continue
+		}
 		// when resending subscriptions, the permissions error should be cleared
 		// since the user may have fixed the permissions issue
 		s.permissionsErr = nil
@@ -6210,6 +6332,7 @@ func (nc *Conn) resendSubscriptions() {
 			nc.bw.writeDirect(fmt.Sprintf(unsubProto, sid, maxStr))
 		}
 	}
+	return nc.flushUnsubscribes()
 }
 
 // This will clear any pending flush calls and release pending calls.
@@ -6224,15 +6347,13 @@ func (nc *Conn) clearPendingFlushCalls() {
 	nc.pongs = nil
 }
 
-// This will clear any pending Request calls.
-// Lock is assumed to be held by the caller.
 func (nc *Conn) clearPendingRequestCalls() {
-	for key, ch := range nc.respMap {
-		if ch != nil {
-			close(ch)
-			delete(nc.respMap, key)
-		}
+	nc.respMu.Lock()
+	for _, ch := range nc.respMap {
+		close(ch)
 	}
+	nc.respMap, nc.respInserts = nil, 0
+	nc.respMu.Unlock()
 }
 
 // Low level close call that will do correct cleanup and set
@@ -6247,6 +6368,10 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 		return
 	}
 	nc.status = CLOSED
+	nc.setRegistryStatus(CLOSED)
+	nc.respMu.Lock()
+	nc.respClosed = true
+	nc.respMu.Unlock()
 
 	// Kick the Go routines so they fall out.
 	nc.kickFlusher()
@@ -6263,6 +6388,7 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 
 	// Clear any queued and blocking Requests.
 	nc.clearPendingRequestCalls()
+	nc.releaseAllSubscriptions()
 
 	// Stop ping timer if set.
 	nc.stopPingTimer()
@@ -6279,44 +6405,6 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 		nc.bw.flush()
 		defer nc.conn.Close()
 	}
-
-	// Close sync subscriber channels and release any
-	// pending NextMsg() calls.
-	nc.subsMu.Lock()
-	for _, s := range nc.subs {
-		s.mu.Lock()
-
-		// Release callers on NextMsg for SyncSubscription only
-		if s.mch != nil && s.typ == SyncSubscription {
-			close(s.mch)
-		}
-		s.mch = nil
-
-		// Call closed handler for non-AsyncSubscription types (AsyncSubscription handlers
-		// are called by waitForMsgs when it exits)
-		var done func(string)
-		if s.typ != AsyncSubscription && s.pDone != nil {
-			done = s.pDone
-		}
-
-		// Mark as invalid, for signaling to waitForMsgs
-		s.closed = true
-		// Mark connection closed in subscription
-		s.connClosed = true
-		// If we have an async subscription, signals it to exit
-		if s.typ == AsyncSubscription && s.pCond != nil {
-			s.pCond.Signal()
-		}
-
-		s.mu.Unlock()
-
-		// Call the closed handler outside the lock to avoid potential deadlocks
-		if done != nil {
-			done(s.Subject)
-		}
-	}
-	nc.subs = nil
-	nc.subsMu.Unlock()
 
 	nc.changeConnStatus(status)
 
@@ -6830,8 +6918,8 @@ func (nc *Conn) StatusChanged(statuses ...Status) chan Status {
 		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}
 	}
 	ch := make(chan Status, 10)
-	nc.mu.Lock()
-	defer nc.mu.Unlock()
+	nc.statusMu.Lock()
+	defer nc.statusMu.Unlock()
 	for _, s := range statuses {
 		nc.registerStatusChangeListener(s, ch)
 	}
@@ -6842,11 +6930,15 @@ func (nc *Conn) StatusChanged(statuses ...Status) chan Status {
 // Events already buffered can still be received. Use this instead of
 // closing the channel yourself.
 func (nc *Conn) RemoveStatusListener(ch chan (Status)) {
-	nc.mu.Lock()
-	defer nc.mu.Unlock()
-
-	for _, listeners := range nc.statListeners {
-		delete(listeners, ch)
+	nc.statusMu.Lock()
+	defer nc.statusMu.Unlock()
+	for status, listeners := range nc.statListeners {
+		listeners.channels = registryRemove(listeners.channels, &listeners.inserts, ch)
+		if len(listeners.channels) == 0 {
+			nc.statListeners = registryRemove(nc.statListeners, &nc.statusInserts, status)
+		} else {
+			nc.statListeners[status] = listeners
+		}
 	}
 	closeStatusListener(ch)
 }
@@ -6862,23 +6954,27 @@ func closeStatusListener(ch chan Status) {
 // it will not be sent on the channel. Closed channels are ignored.
 // The lock should be held entering.
 func (nc *Conn) registerStatusChangeListener(status Status, ch chan Status) {
-	if nc.statListeners == nil {
-		nc.statListeners = make(map[Status]map[chan Status]struct{})
-	}
-	if _, ok := nc.statListeners[status]; !ok {
-		nc.statListeners[status] = make(map[chan Status]struct{})
-	}
-	nc.statListeners[status][ch] = struct{}{}
+	listeners := nc.statListeners[status]
+	listeners.channels = registryInsert(listeners.channels, &listeners.inserts, ch, struct{}{})
+	nc.statListeners = registryInsert(nc.statListeners, &nc.statusInserts, status, listeners)
 }
 
 // sendStatusEvent sends connection status event to all channels.
 // If channel is closed, or there is no listener, sendStatusEvent
 // will not block. Lock should be held entering.
 func (nc *Conn) sendStatusEvent(s Status) {
-	for ch := range nc.statListeners[s] {
+	nc.statusMu.Lock()
+	defer nc.statusMu.Unlock()
+	listeners := nc.statListeners[s]
+	for ch := range listeners.channels {
 		if !notifyStatusListener(ch, s) {
-			delete(nc.statListeners[s], ch)
+			listeners.channels = registryRemove(listeners.channels, &listeners.inserts, ch)
 		}
+	}
+	if len(listeners.channels) == 0 {
+		nc.statListeners = registryRemove(nc.statListeners, &nc.statusInserts, s)
+	} else {
+		nc.statListeners[s] = listeners
 	}
 }
 
@@ -6904,6 +7000,7 @@ func (nc *Conn) changeConnStatus(status Status) {
 	if nc == nil {
 		return
 	}
+	nc.setRegistryStatus(status)
 	nc.sendStatusEvent(status)
 	nc.status = status
 }

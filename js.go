@@ -1943,7 +1943,7 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 		ocb := cb
 		cb = func(m *Msg) { ocb(m); m.Ack() }
 	}
-	sub, err := nc.subscribe(deliver, queue, cb, ch, nil, isSync, jsi)
+	sub, err := nc.subscribeContext(o.ctx, deliver, queue, cb, ch, nil, isSync, jsi)
 	if err != nil {
 		return nil, err
 	}
@@ -2295,11 +2295,11 @@ func (sub *Subscription) applyNewSID() (osid, nsid int64, ok bool) {
 		sub.mu.Lock()
 		return osid, 0, false
 	}
-	delete(nc.subs, osid)
+	nc.subs = registryRemove(nc.subs, &nc.subInserts, osid)
 	// Place new one.
 	nc.ssid++
 	nsid = nc.ssid
-	nc.subs[nsid] = sub
+	nc.subs = registryInsert(nc.subs, &nc.subInserts, nsid, sub)
 	sub.sid = nsid
 	nc.subsMu.Unlock()
 
@@ -2448,6 +2448,7 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 func (nc *Conn) rewireOrderedSub(sub *Subscription, osid, nsid int64, deliver, maxStr string) bool {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
+	nc.flushUnsubscribes()
 
 	nc.bw.appendString(fmt.Sprintf(unsubProto, osid, _EMPTY_))
 	nc.subsMu.RLock()
@@ -2455,7 +2456,7 @@ func (nc *Conn) rewireOrderedSub(sub *Subscription, osid, nsid int64, deliver, m
 	// A draining subscription is only removed from nc.subs once the drain
 	// completes, and that removal sends no UNSUB, so subscribing the new sid
 	// here would leave interest on the server for the life of the connection.
-	registered := nc.subs[nsid] == sub && !sub.draining
+	registered := nc.subs[nsid] == sub && !sub.draining && !sub.closed
 	sub.mu.Unlock()
 	nc.subsMu.RUnlock()
 	if registered {
@@ -2464,6 +2465,7 @@ func (nc *Conn) rewireOrderedSub(sub *Subscription, osid, nsid int64, deliver, m
 			nc.bw.appendString(fmt.Sprintf(unsubProto, nsid, maxStr))
 		}
 	}
+	nc.flushUnsubscribes()
 	nc.kickFlusher()
 	return registered
 }
