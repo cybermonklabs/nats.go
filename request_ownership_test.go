@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -536,4 +538,147 @@ func TestRequestOwnershipInitialConnectRetryClearsTerminalState(t *testing.T) {
 	if err != nil || reply == nil || string(reply.Data) != "answered" {
 		t.Fatalf("request after initial connection retry: reply=%v error=%v", reply, err)
 	}
+}
+
+func assertContendedLockRequestInBubble(t *testing.T) {
+	t.Helper()
+	nc := ownershipConn(t)
+
+	nc.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			nc.mu.Unlock()
+		}
+	}()
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	canceledDone := make(chan error, 1)
+	go func() {
+		canceledDone <- nc.lockRequest(cancelCtx)
+	}()
+
+	synctest.Wait()
+	time.Sleep(3 * time.Millisecond)
+	synctest.Wait()
+	select {
+	case err := <-canceledDone:
+		t.Fatalf("contended lockRequest returned while nc.mu was held: %v", err)
+	default:
+	}
+
+	cancel()
+	synctest.Wait()
+	select {
+	case err := <-canceledDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled lockRequest returned %v, want %v", err, context.Canceled)
+		}
+	default:
+		t.Fatal("canceled lockRequest did not return while nc.mu stayed held")
+	}
+	if nc.mu.TryLock() {
+		nc.mu.Unlock()
+		t.Fatal("canceled lockRequest released held nc.mu")
+	}
+
+	nc.mu.Unlock()
+	locked = false
+	time.Sleep(3 * time.Millisecond)
+	synctest.Wait()
+	if !nc.mu.TryLock() {
+		t.Fatal("canceled lockRequest performed a late acquisition after unlock")
+	}
+	locked = true
+
+	acquireCtx, acquireCancel := context.WithCancel(t.Context())
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer func() {
+		releaseLock()
+		acquireCancel()
+		synctest.Wait()
+	}()
+
+	acquiredDone := make(chan error, 1)
+	go func() {
+		err := nc.lockRequest(acquireCtx)
+		acquiredDone <- err
+		if err == nil {
+			<-release
+			nc.mu.Unlock()
+		}
+	}()
+
+	synctest.Wait()
+	time.Sleep(2 * time.Millisecond)
+	synctest.Wait()
+	select {
+	case err := <-acquiredDone:
+		t.Fatalf("contended lockRequest returned before nc.mu was unlocked: %v", err)
+	default:
+	}
+
+	nc.mu.Unlock()
+	locked = false
+	time.Sleep(2 * time.Millisecond)
+	synctest.Wait()
+	select {
+	case err := <-acquiredDone:
+		if err != nil {
+			t.Fatalf("contended lockRequest after unlock returned %v", err)
+		}
+	default:
+		t.Fatal("contended lockRequest did not acquire nc.mu after unlock")
+	}
+	if nc.mu.TryLock() {
+		nc.mu.Unlock()
+		t.Fatal("successful lockRequest returned without holding nc.mu")
+	}
+
+	releaseLock()
+	synctest.Wait()
+	if !nc.mu.TryLock() {
+		t.Fatal("released lockRequest retained nc.mu")
+	}
+	nc.mu.Unlock()
+}
+
+func TestRequestOwnershipLockContentionAcrossSynctestBubbles(t *testing.T) {
+	prevNew := globalTimerPool.p.New
+	// Two GCs clear both primary and victim caches across all Ps without
+	// copying sync.Pool or altering GOMAXPROCS/GC settings.
+	clearTimerPool := func() {
+		runtime.GC()
+		runtime.GC()
+	}
+	t.Cleanup(func() {
+		globalTimerPool.p.New = prevNew
+		clearTimerPool()
+	})
+
+	globalTimerPool.p.New = nil
+	clearTimerPool()
+
+	var foreignTimer *time.Timer
+	synctest.Test(t, func(t *testing.T) {
+		foreignTimer = time.NewTimer(time.Hour)
+		foreignTimer.Stop()
+		assertContendedLockRequestInBubble(t)
+	})
+
+	// Supply bubble 1's actual timer through sync.Pool.New so cross-bubble
+	// reuse in bubble 2 is deterministic even under -race.
+	clearTimerPool()
+	globalTimerPool.p.New = func() any {
+		return foreignTimer
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		assertContendedLockRequestInBubble(t)
+	})
 }

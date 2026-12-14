@@ -77,8 +77,10 @@ func (nc *Conn) lockRequest(ctx context.Context) error {
 		}
 		return nil
 	}
-	timer := globalTimerPool.Get(time.Millisecond)
-	defer globalTimerPool.Put(timer)
+	// Keep the retry timer local to this call; a process-wide pool can hand a
+	// synctest bubble a timer created in another bubble.
+	timer := time.NewTimer(time.Millisecond)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
