@@ -1449,6 +1449,8 @@ type jsSub struct {
 	ccreq   *createConsumerRequest
 	// A reset waits for the buffer to drain, see tryResetOrderedConsumer.
 	resetPending bool
+	// A reset can finish creating a consumer after local interest has ended.
+	resetWorkers sync.WaitGroup
 
 	// Heartbeats and Flow Control handling from push consumers.
 	hbc    *time.Timer
@@ -1460,11 +1462,11 @@ type jsSub struct {
 	fciseq uint64
 	csfct  *time.Timer
 
-	// context set on js.Subscribe used e.g. to recreate ordered consumer
-	ctx context.Context
-
 	// Cancellation function to cancel context on drain/unsubscribe.
-	cancel func()
+	cancel       func()
+	contextStop  func() bool
+	contextDone  chan struct{}
+	contextOwner *subscriptionContextOwner
 }
 
 // Deletes the JS Consumer.
@@ -1818,6 +1820,13 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 	if consumer == _EMPTY_ {
 		consumer = o.cfg.Durable
 	}
+	waiting := ctx
+	if waiting == nil {
+		waiting = context.Background()
+	}
+	if err := nc.waitSubscriptionCleanup(waiting); err != nil {
+		return nil, err
+	}
 
 	// Find the stream mapped to the subject if not bound to a stream already.
 	if stream == _EMPTY_ {
@@ -1920,6 +1929,11 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 	if ctx != nil {
 		ctx, cancel = context.WithCancel(ctx)
 	}
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
 
 	jsi := &jsSub{
 		js:       js,
@@ -1935,7 +1949,6 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 		psubj:    subj,
 		cancel:   cancel,
 		ackNone:  o.cfg.AckPolicy == AckNonePolicy,
-		ctx:      o.ctx,
 	}
 
 	// Auto acknowledge unless manual ack is set or policy is set to AckNonePolicy
@@ -1943,7 +1956,7 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 		ocb := cb
 		cb = func(m *Msg) { ocb(m); m.Ack() }
 	}
-	sub, err := nc.subscribe(deliver, queue, cb, ch, nil, isSync, jsi)
+	sub, err := nc.subscribeContext(o.ctx, deliver, queue, cb, ch, nil, isSync, jsi)
 	if err != nil {
 		return nil, err
 	}
@@ -2022,7 +2035,7 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 				jsi.hbi = info.Config.Heartbeat
 
 				// Recreate the subscription here.
-				sub, err = nc.subscribe(jsi.deliver, queue, cb, ch, nil, isSync, jsi)
+				sub, err = nc.subscribeContext(o.ctx, jsi.deliver, queue, cb, ch, nil, isSync, jsi)
 				if err != nil {
 					return nil, err
 				}
@@ -2069,15 +2082,39 @@ func (js *js) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, isSync,
 		sub.chanSubcheckForFlowControlResponse()
 	}
 
-	// Wait for context to get canceled if there is one.
 	if ctx != nil {
-		go func() {
-			<-ctx.Done()
-			sub.Unsubscribe()
-		}()
+		sub.watchContext(ctx)
 	}
+	cancel = nil
 
 	return sub, nil
+}
+
+func (sub *Subscription) watchContext(ctx context.Context) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	owner := &subscriptionContextOwner{ctx: ctx, done: make(chan struct{})}
+	sub.conn.contextMu.Lock()
+	owner.next = sub.conn.contextSubs
+	sub.conn.contextSubs = owner
+	sub.conn.contextMu.Unlock()
+	sub.jsi.contextDone, sub.jsi.contextOwner = owner.done, owner
+	sub.jsi.contextStop = context.AfterFunc(ctx, func() {
+		defer sub.finishContext(owner)
+		_ = sub.unsubscribe(false)
+	})
+}
+
+func (sub *Subscription) finishContext(owner *subscriptionContextOwner) {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.conn.finishSubscriptionContext(owner)
+	if sub.jsi.contextOwner == owner {
+		sub.jsi.contextStop, sub.jsi.contextDone, sub.jsi.contextOwner = nil, nil, nil
+	}
 }
 
 // InitialConsumerPending returns the number of messages pending to be
@@ -2295,11 +2332,11 @@ func (sub *Subscription) applyNewSID() (osid, nsid int64, ok bool) {
 		sub.mu.Lock()
 		return osid, 0, false
 	}
-	delete(nc.subs, osid)
+	nc.subs = registryRemove(nc.subs, &nc.subInserts, osid)
 	// Place new one.
 	nc.ssid++
 	nsid = nc.ssid
-	nc.subs[nsid] = sub
+	nc.subs = registryInsert(nc.subs, &nc.subInserts, nsid, sub)
 	sub.sid = nsid
 	nc.subsMu.Unlock()
 
@@ -2329,7 +2366,10 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 			// existing sub and be done. The sid is read in the go routine
 			// because it is protected by subsMu, which cannot be acquired
 			// here since sub.mu is held.
+			resets := &sub.jsi.resetWorkers
+			resets.Add(1)
 			go func() {
+				defer resets.Done()
 				nc.mu.Lock()
 				nc.subsMu.RLock()
 				sid := sub.sid
@@ -2344,7 +2384,7 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 
 	// Quick unsubscribe. Since we know this is a simple push subscriber we do in place.
 	osid, nsid, ok := sub.applyNewSID()
-	if !ok {
+	if !ok || sub.closed || sub.draining {
 		return
 	}
 
@@ -2354,7 +2394,10 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 
 	// We are still in the low level readLoop for the connection so we need
 	// to spin a go routine to try to create the new consumer.
+	resets := &sub.jsi.resetWorkers
+	resets.Add(1)
 	go func() {
+		defer resets.Done()
 		// Unsubscribe and subscribe with new inbox and sid.
 		// Remap a new low level sub into this sub since its client accessible.
 		// This is done here in this go routine to prevent lock inversion.
@@ -2392,11 +2435,14 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 		sub.mu.Unlock()
 
 		sub.mu.Lock()
-		// Attempt to delete the existing consumer.
-		// We don't wait for the response since even if it's unsuccessful,
-		// inactivity threshold will kick in and delete it.
-		if jsi.consumer != _EMPTY_ {
-			go js.DeleteConsumer(jsi.stream, jsi.consumer)
+		stream, previous := jsi.stream, jsi.consumer
+		if previous != _EMPTY_ {
+			deleted := make(chan struct{})
+			go func() {
+				defer close(deleted)
+				_ = js.DeleteConsumer(stream, previous)
+			}()
+			defer func() { <-deleted }()
 		}
 		jsi.consumer = ""
 		sub.mu.Unlock()
@@ -2431,7 +2477,7 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 			// The consumer is not attached to anything anymore, so delete it
 			// rather than waiting for the inactivity threshold.
 			sub.mu.Unlock()
-			go js.DeleteConsumer(jsi.stream, cinfo.Name)
+			_ = js.DeleteConsumer(jsi.stream, cinfo.Name)
 			return
 		}
 		jsi.consumer = cinfo.Name
@@ -2448,6 +2494,7 @@ func (sub *Subscription) resetOrderedConsumer(sseq uint64) {
 func (nc *Conn) rewireOrderedSub(sub *Subscription, osid, nsid int64, deliver, maxStr string) bool {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
+	nc.flushUnsubscribes()
 
 	nc.bw.appendString(fmt.Sprintf(unsubProto, osid, _EMPTY_))
 	nc.subsMu.RLock()
@@ -2455,7 +2502,7 @@ func (nc *Conn) rewireOrderedSub(sub *Subscription, osid, nsid int64, deliver, m
 	// A draining subscription is only removed from nc.subs once the drain
 	// completes, and that removal sends no UNSUB, so subscribing the new sid
 	// here would leave interest on the server for the life of the connection.
-	registered := nc.subs[nsid] == sub && !sub.draining
+	registered := nc.subs[nsid] == sub && !sub.draining && !sub.closed
 	sub.mu.Unlock()
 	nc.subsMu.RUnlock()
 	if registered {
@@ -2464,6 +2511,7 @@ func (nc *Conn) rewireOrderedSub(sub *Subscription, osid, nsid int64, deliver, m
 			nc.bw.appendString(fmt.Sprintf(unsubProto, nsid, maxStr))
 		}
 	}
+	nc.flushUnsubscribes()
 	nc.kickFlusher()
 	return registered
 }

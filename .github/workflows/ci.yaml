@@ -10,9 +10,11 @@ on:
 permissions:
   contents: read
 
+# A fork runs its jobs on GitHub's standard runners: the 8-core runner label is upstream's own.
+
 jobs:
     lint:
-        runs-on: ubuntu-latest-8-cores
+        runs-on: ubuntu-latest
         steps:
             - name: Checkout code
               uses: actions/checkout@v6
@@ -40,7 +42,7 @@ jobs:
                 GOFLAGS="-mod=mod -modfile=go_test.mod" golangci-lint run --timeout 5m0s ./jetstream/...
 
     test:
-        runs-on: ubuntu-latest-8-cores
+        runs-on: ubuntu-latest
         # Run inside an alpine container on the same docker network as the
         # tester service so the spawned NATS servers are reachable by service
         # name (no host port publishing needed).
@@ -91,8 +93,9 @@ jobs:
                   go test -modfile=go_test.mod -race -v -p=1 ./... --failfast -vet=off -tags=internal_testing
                 fi
 
+            # Coveralls holds this upstream repository's account, not a fork's.
             - name: Coveralls
-              if: matrix.coverage
+              if: matrix.coverage && github.repository == 'nats-io/nats.go'
               uses: coverallsapp/github-action@v2
               with:
                file: acc.out

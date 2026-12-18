@@ -15,6 +15,7 @@ package nats
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 )
 
@@ -57,25 +58,20 @@ func (nc *Conn) requestWithContext(ctx context.Context, subj string, hdr, data [
 	if nc.useOldRequestStyle() {
 		m, err = nc.oldRequestWithContext(ctx, subj, hdr, data)
 	} else {
-		mch, token, err := nc.createNewRequestAndSend(subj, hdr, data)
+		mch, token, err := nc.createNewRequestAndSendContext(ctx, subj, hdr, data)
 		if err != nil {
 			return nil, err
 		}
+		defer nc.cancelResponse(token, mch)
 
 		var ok bool
 
 		select {
 		case m, ok = <-mch:
 			if !ok {
-				if nc.IsClosed() {
-					return nil, ErrConnectionClosed
-				}
-				return nil, ErrDisconnected
+				return nil, nc.responseClosedError()
 			}
 		case <-ctx.Done():
-			nc.mu.Lock()
-			delete(nc.respMap, token)
-			nc.mu.Unlock()
 			return nil, ctx.Err()
 		}
 	}
@@ -91,14 +87,25 @@ func (nc *Conn) oldRequestWithContext(ctx context.Context, subj string, hdr, dat
 	inbox := nc.NewInbox()
 	ch := make(chan *Msg, RequestChanLen)
 
-	s, err := nc.subscribe(inbox, _EMPTY_, nil, ch, nil, true, nil)
-	if err != nil {
+	if err := nc.lockRequest(ctx); err != nil {
 		return nil, err
 	}
-	s.AutoUnsubscribe(1)
+	s, err := nc.subscribeLockedContext(ctx, inbox, _EMPTY_, nil, ch, nil, true, nil)
+	if err != nil {
+		nc.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Lock()
+	s.max = 1
+	s.mu.Unlock()
+	if !nc.isReconnecting() {
+		nc.bw.appendString(fmt.Sprintf(unsubProto, s.sid, "1"))
+		nc.kickFlusher()
+	}
+	nc.mu.Unlock()
 	defer s.Unsubscribe()
 
-	err = nc.publish(subj, inbox, false, hdr, data)
+	err = nc.publishContext(ctx, subj, inbox, false, hdr, data, false)
 	if err != nil {
 		return nil, err
 	}
@@ -186,15 +193,28 @@ func (nc *Conn) FlushWithContext(ctx context.Context) error {
 		return ErrNoDeadlineContext
 	}
 
-	nc.mu.Lock()
+	if err := nc.lockRequest(ctx); err != nil {
+		return err
+	}
 	if nc.isClosed() {
 		nc.mu.Unlock()
 		return ErrConnectionClosed
 	}
+	if err := nc.flushUnsubscribes(); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
 	// Create a buffered channel to prevent chan send to block
 	// in processPong()
 	ch := make(chan struct{}, 1)
-	nc.sendPing(ch)
+	if err := nc.sendPing(ch); err != nil {
+		nc.mu.Unlock()
+		return err
+	}
 	nc.mu.Unlock()
 
 	var err error
