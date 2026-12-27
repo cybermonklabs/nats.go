@@ -664,7 +664,7 @@ type Conn struct {
 	// atomic.* functions crash on 32bit machines if operand is not aligned
 	// at 64bit. See https://github.com/golang/go/issues/599
 	Statistics
-	mu sync.RWMutex
+	mu connMutex
 	// Opts holds the configuration of the Conn.
 	// Modifying the configuration of a running Conn is a race.
 	Opts    Options
@@ -681,7 +681,7 @@ type Conn struct {
 	// so that a subscription and the id it is registered under always stay
 	// in sync.
 	//
-	// The lock ordering for a connection is nc.mu -> nc.subsMu -> sub.mu:
+	// The lock ordering for a connection is nc.mu -> nc.subsMu -> sub.mu -> nc.statMu:
 	// each of these may be acquired while holding any of the ones to its
 	// left, and none of them may be acquired while holding one to its
 	// right.
@@ -692,6 +692,7 @@ type Conn struct {
 	pongs         []chan struct{}
 	scratch       [scratchSize]byte
 	status        Status
+	statMu        sync.Mutex
 	statListeners map[Status]map[chan Status]struct{}
 	initc         bool // true if the connection is performing the initial connect
 	err           error
@@ -7087,14 +7088,15 @@ func (nc *Conn) GetClientID() (uint64, error) {
 // If no statuses are provided, defaults will be used: CONNECTED, RECONNECTING, DISCONNECTED, CLOSED.
 // The channel buffers up to 10 events; further events are dropped while it is full.
 // It stays registered, and is not closed when the connection closes, until it is
-// removed with RemoveStatusListener.
+// removed with RemoveStatusListener. It does not wait for a connection writer,
+// so a listener added during a transition receives that transition's later events.
 func (nc *Conn) StatusChanged(statuses ...Status) chan Status {
 	if len(statuses) == 0 {
 		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}
 	}
 	ch := make(chan Status, 10)
-	nc.mu.Lock()
-	defer nc.mu.Unlock()
+	nc.statMu.Lock()
+	defer nc.statMu.Unlock()
 	for _, s := range statuses {
 		nc.registerStatusChangeListener(s, ch)
 	}
@@ -7103,10 +7105,10 @@ func (nc *Conn) StatusChanged(statuses ...Status) chan Status {
 
 // RemoveStatusListener unregisters ch from all statuses and closes it.
 // Events already buffered can still be received. Use this instead of
-// closing the channel yourself.
+// closing the channel yourself. It does not wait for a connection writer.
 func (nc *Conn) RemoveStatusListener(ch chan (Status)) {
-	nc.mu.Lock()
-	defer nc.mu.Unlock()
+	nc.statMu.Lock()
+	defer nc.statMu.Unlock()
 
 	for _, listeners := range nc.statListeners {
 		delete(listeners, ch)
@@ -7123,7 +7125,7 @@ func closeStatusListener(ch chan Status) {
 // registerStatusChangeListener registers a channel waiting for a specific status change event.
 // Status change events are non-blocking - if no receiver is waiting for the status change,
 // it will not be sent on the channel. Closed channels are ignored.
-// The lock should be held entering.
+// nc.statMu should be held entering.
 func (nc *Conn) registerStatusChangeListener(status Status, ch chan Status) {
 	if nc.statListeners == nil {
 		nc.statListeners = make(map[Status]map[chan Status]struct{})
@@ -7136,8 +7138,10 @@ func (nc *Conn) registerStatusChangeListener(status Status, ch chan Status) {
 
 // sendStatusEvent sends connection status event to all channels.
 // If channel is closed, or there is no listener, sendStatusEvent
-// will not block. Lock should be held entering.
+// will not block. It takes nc.statMu.
 func (nc *Conn) sendStatusEvent(s Status) {
+	nc.statMu.Lock()
+	defer nc.statMu.Unlock()
 	for ch := range nc.statListeners[s] {
 		if !notifyStatusListener(ch, s) {
 			delete(nc.statListeners[s], ch)

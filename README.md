@@ -439,6 +439,11 @@ sub, err := nc.SubscribeSync("foo")
 msg, err := sub.NextMsgWithContext(ctx)
 
 ```
+`Conn.MaxPayloadWithContext(ctx)` and `Conn.StatusWithContext(ctx)` read the live server payload limit and connection status within the context's lifetime.
+If a connection writer holds the lock until the context ends, either call removes its pending read before returning the context error; it leaves no lock-waiting goroutine.
+A value that the writer handed over before the call gave up is returned without an error.
+The existing `MaxPayload()` and `Status()` methods continue to wait without a context bound.
+
 
 ## Backward compatibility
 

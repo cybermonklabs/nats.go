@@ -39,10 +39,12 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nats-io/nkeys"
@@ -2855,4 +2857,604 @@ func TestParseInt64Overflow(t *testing.T) {
 	if got := parseInt64([]byte("9223372036854775807")); got != math.MaxInt64 {
 		t.Errorf("MaxInt64: got %d, want %d", got, int64(math.MaxInt64))
 	}
+}
+
+type readResult[T any] struct {
+	value T
+	err   error
+}
+
+func startRead[T any](ctx context.Context, nc *Conn, read func(*Conn, context.Context) (T, error)) <-chan readResult[T] {
+	result := make(chan readResult[T], 1)
+	go func() {
+		value, err := read(nc, ctx)
+		result <- readResult[T]{value, err}
+	}()
+	return result
+}
+
+func awaitRead[T any](t *testing.T, result <-chan readResult[T]) readResult[T] {
+	t.Helper()
+	select {
+	case r := <-result:
+		return r
+	case <-time.After(5 * time.Second):
+	}
+	t.Fatal("the context-bounded read did not return within 5s")
+	return readResult[T]{}
+}
+
+func queuedReads(nc *Conn) int {
+	nc.mu.readMu.Lock()
+	defer nc.mu.readMu.Unlock()
+	n := 0
+	for r := nc.mu.head; r != nil; r = r.next {
+		n++
+	}
+	return n
+}
+
+func awaitQueuedReads(t *testing.T, nc *Conn, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for queuedReads(nc) != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d context-bounded reads queued after 5s, want %d", queuedReads(nc), n)
+		}
+		runtime.Gosched()
+	}
+}
+
+func awaitPendingWriter(t *testing.T, nc *Conn) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for nc.mu.TryRLock() {
+		nc.mu.RUnlock()
+		if time.Now().After(deadline) {
+			t.Fatal("no writer asked for the connection lock within 5s")
+		}
+		runtime.Gosched()
+	}
+}
+
+func writeLockedConn(t *testing.T, limit int64) (*Conn, func()) {
+	t.Helper()
+	nc := &Conn{}
+	nc.info.MaxPayload = limit
+	nc.status = CONNECTED
+	nc.mu.Lock()
+	unlock := sync.OnceFunc(nc.mu.Unlock)
+	t.Cleanup(unlock)
+	return nc, unlock
+}
+
+func testReadGivesUpWhileWriteLocked[T comparable](t *testing.T, read func(*Conn, context.Context) (T, error), zero T) {
+	check := func(t *testing.T, nc *Conn, unlock func(), result <-chan readResult[T], want error) {
+		t.Helper()
+		if r := awaitRead(t, result); r.err != want || r.value != zero {
+			t.Fatalf("read returned (%v, %v), want (%v, %v)", r.value, r.err, zero, want)
+		}
+		if n := queuedReads(nc); n != 0 {
+			t.Fatalf("%d context-bounded reads still queued after the read returned, want 0", n)
+		}
+		if nc.mu.TryRLock() {
+			nc.mu.RUnlock()
+			t.Fatal("the connection lock was free before its writer let go")
+		}
+		unlock()
+		if !nc.mu.TryLock() {
+			t.Fatal("the connection lock was not free after its writer let go")
+		}
+		nc.mu.Unlock()
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		nc, unlock := writeLockedConn(t, 1024)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := startRead(ctx, nc, read)
+		awaitQueuedReads(t, nc, 1)
+		cancel()
+		check(t, nc, unlock, result, context.Canceled)
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		// The bubble's clock reaches the deadline only after the read waits in
+		// the queue.
+		synctest.Test(t, func(t *testing.T) {
+			nc, unlock := writeLockedConn(t, 1024)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			result := startRead(ctx, nc, read)
+			synctest.Wait()
+			if n := queuedReads(nc); n != 1 {
+				t.Fatalf("%d context-bounded reads queued before the deadline, want 1", n)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("the deadline passed before the read queued: %v", ctx.Err())
+			}
+			check(t, nc, unlock, result, context.DeadlineExceeded)
+		})
+	})
+}
+
+func testReadInvalidContext[T comparable](t *testing.T, read func(*Conn, context.Context) (T, error), zero T) {
+	nc := &Conn{}
+	nc.info.MaxPayload = 1024
+	nc.status = CONNECTED
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	var noConn *Conn
+	for _, test := range []struct {
+		name string
+		nc   *Conn
+		ctx  context.Context
+		want error
+	}{
+		{"nil context", nc, nil, ErrInvalidContext},
+		{"nil context and connection", noConn, nil, ErrInvalidContext},
+		{"nil connection", noConn, t.Context(), ErrInvalidConnection},
+		{"nil connection and canceled context", noConn, canceled, ErrInvalidConnection},
+		{"canceled", nc, canceled, context.Canceled},
+		{"expired", nc, expired, context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if value, err := read(test.nc, test.ctx); err != test.want || value != zero {
+				t.Fatalf("read returned (%v, %v), want (%v, %v)", value, err, zero, test.want)
+			}
+		})
+	}
+
+	t.Run("canceled while write locked", func(t *testing.T) {
+		nc.mu.Lock()
+		defer nc.mu.Unlock()
+		if r := awaitRead(t, startRead(canceled, nc, read)); r.err != context.Canceled || r.value != zero {
+			t.Fatalf("read returned (%v, %v), want (%v, %v)", r.value, r.err, zero, context.Canceled)
+		}
+		if n := queuedReads(nc); n != 0 {
+			t.Fatalf("%d context-bounded reads queued, want 0", n)
+		}
+	})
+}
+
+func testReadNoAllocUncontended[T comparable](t *testing.T, read func(*Conn, context.Context) (T, error), want T) {
+	nc := &Conn{}
+	nc.info.MaxPayload = 1024
+	nc.status = CONNECTED
+	ctx := context.Background()
+	var value T
+	var err error
+	allocs := testing.AllocsPerRun(100, func() {
+		value, err = read(nc, ctx)
+	})
+	if allocs != 0 {
+		t.Fatalf("read allocated %v times per call, want 0", allocs)
+	}
+	if err != nil || value != want {
+		t.Fatalf("read returned (%v, %v), want (%v, nil)", value, err, want)
+	}
+}
+
+func TestMaxPayloadWithContextServedAtWriterUnlock(t *testing.T) {
+	nc, unlockFirst := writeLockedConn(t, 1024)
+	read := startRead(t.Context(), nc, (*Conn).MaxPayloadWithContext)
+	awaitQueuedReads(t, nc, 1)
+	nc.info.MaxPayload = 4096
+	select {
+	case r := <-read:
+		t.Fatalf("read returned (%d, %v) while the writer held the lock", r.value, r.err)
+	default:
+	}
+
+	nextLocked, release, nextDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseNext := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseNext)
+	go func() {
+		defer close(nextDone)
+		nc.mu.Lock()
+		nc.info.MaxPayload = 8192
+		close(nextLocked)
+		<-release
+		nc.mu.Unlock()
+	}()
+	unlockFirst()
+
+	select {
+	case <-nextLocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next writer did not get the lock after the first writer let go")
+	}
+	if r := awaitRead(t, read); r.err != nil || r.value != 4096 {
+		t.Fatalf("read returned (%d, %v), want (4096, nil)", r.value, r.err)
+	}
+	releaseNext()
+	select {
+	case <-nextDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next writer did not finish")
+	}
+	if limit, err := nc.MaxPayloadWithContext(t.Context()); err != nil || limit != 8192 {
+		t.Fatalf("read after both writers returned (%d, %v), want (8192, nil)", limit, err)
+	}
+	if n := queuedReads(nc); n != 0 {
+		t.Fatalf("%d context-bounded reads still queued, want 0", n)
+	}
+}
+
+func TestMaxPayloadWithContextGivesUpWhileWriteLocked(t *testing.T) {
+	testReadGivesUpWhileWriteLocked(t, (*Conn).MaxPayloadWithContext, 0)
+}
+
+func TestMaxPayloadWithContextRetriesAfterWriterLeft(t *testing.T) {
+	nc, unlock := writeLockedConn(t, 1024)
+	nc.changeConnStatus(RECONNECTING)
+	unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// The free lock stands for a writer that let go, queue drained, after
+	// the context-bounded read's TryRLock failed and before it registered.
+	want := connSnapshot{maxPayload: 1024, status: RECONNECTING}
+	if got, err := nc.waitForSnapshot(ctx); err != nil || got != want {
+		t.Fatalf("waitForSnapshot on a free lock returned (%+v, %v), want (%+v, nil)", got, err, want)
+	}
+	if n := queuedReads(nc); n != 0 {
+		t.Fatalf("%d context-bounded reads queued on a free lock, want 0", n)
+	}
+}
+
+func TestMaxPayloadWithContextAsyncINFO(t *testing.T) {
+	nc := &Conn{Opts: GetDefaultOptions()}
+	nc.info.MaxPayload = 1024
+	nc.mu.RLock()
+	runlock := sync.OnceFunc(nc.mu.RUnlock)
+	t.Cleanup(runlock)
+	infoDone := make(chan struct{})
+	go func() {
+		defer close(infoDone)
+		nc.processAsyncInfo([]byte(`{"max_payload":2048}`))
+	}()
+	awaitPendingWriter(t, nc)
+	read := startRead(t.Context(), nc, (*Conn).MaxPayloadWithContext)
+	awaitQueuedReads(t, nc, 1)
+	runlock()
+
+	if r := awaitRead(t, read); r.err != nil || r.value != 2048 {
+		t.Fatalf("read returned (%d, %v), want (2048, nil)", r.value, r.err)
+	}
+	select {
+	case <-infoDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processAsyncInfo did not return")
+	}
+}
+
+func TestMaxPayloadWithContextHandshakeRollback(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	nc := &Conn{Opts: GetDefaultOptions(), conn: client}
+	// Without a nonce, processExpectedInfo refuses an nkey user after it
+	// parsed the INFO, and tls_required makes processConnectInit roll that
+	// INFO back.
+	nc.Opts.Nkey = "UNKEY"
+	nc.info.MaxPayload = 1024
+	nc.newReaderWriter()
+	nc.bindToNewConn()
+	written := make(chan error, 1)
+	go func() {
+		_, err := server.Write([]byte("INFO {\"max_payload\":8192,\"tls_required\":true}\r\n"))
+		written <- err
+	}()
+
+	nc.mu.Lock()
+	unlock := sync.OnceFunc(nc.mu.Unlock)
+	t.Cleanup(unlock)
+	read := startRead(t.Context(), nc, (*Conn).MaxPayloadWithContext)
+	awaitQueuedReads(t, nc, 1)
+	err := nc.processConnectInit()
+	unlock()
+	if !errors.Is(err, ErrNkeysNotSupported) {
+		t.Fatalf("processConnectInit returned %v, want %v", err, ErrNkeysNotSupported)
+	}
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatalf("write the INFO: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the INFO was not read")
+	}
+	if r := awaitRead(t, read); r.err != nil || r.value != 1024 {
+		t.Fatalf("read returned (%d, %v), want (1024, nil)", r.value, r.err)
+	}
+}
+
+func TestMaxPayloadWithContextInvalidContext(t *testing.T) {
+	testReadInvalidContext(t, (*Conn).MaxPayloadWithContext, 0)
+}
+
+func TestMaxPayloadWithContextNoAllocUncontended(t *testing.T) {
+	testReadNoAllocUncontended(t, (*Conn).MaxPayloadWithContext, 1024)
+}
+
+func TestMaxPayloadWaitsForWriter(t *testing.T) {
+	nc := &Conn{}
+	nc.info.MaxPayload = 1024
+	nc.mu.Lock()
+	got := make(chan int64, 1)
+	go func() { got <- nc.MaxPayload() }()
+	nc.info.MaxPayload = 4096
+	nc.mu.Unlock()
+	select {
+	case limit := <-got:
+		if limit != 4096 {
+			t.Fatalf("MaxPayload returned %d, want 4096", limit)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("MaxPayload did not return after the writer let go")
+	}
+	if n := queuedReads(nc); n != 0 {
+		t.Fatalf("%d context-bounded reads queued by MaxPayload, want 0", n)
+	}
+}
+
+func TestStatusWithContextServedAtWriterUnlock(t *testing.T) {
+	nc, unlockFirst := writeLockedConn(t, 1024)
+	read := startRead(t.Context(), nc, (*Conn).StatusWithContext)
+	awaitQueuedReads(t, nc, 1)
+	nc.changeConnStatus(RECONNECTING)
+	select {
+	case r := <-read:
+		t.Fatalf("read returned (%v, %v) while the writer held the lock", r.value, r.err)
+	default:
+	}
+
+	nextLocked, release, nextDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseNext := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseNext)
+	go func() {
+		defer close(nextDone)
+		nc.mu.Lock()
+		nc.changeConnStatus(CLOSED)
+		close(nextLocked)
+		<-release
+		nc.mu.Unlock()
+	}()
+	unlockFirst()
+
+	select {
+	case <-nextLocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next writer did not get the lock after the first writer let go")
+	}
+	if r := awaitRead(t, read); r.err != nil || r.value != RECONNECTING {
+		t.Fatalf("read returned (%v, %v), want (%v, nil)", r.value, r.err, RECONNECTING)
+	}
+	releaseNext()
+	select {
+	case <-nextDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next writer did not finish")
+	}
+	if status, err := nc.StatusWithContext(t.Context()); err != nil || status != CLOSED {
+		t.Fatalf("read after both writers returned (%v, %v), want (%v, nil)", status, err, CLOSED)
+	}
+	if n := queuedReads(nc); n != 0 {
+		t.Fatalf("%d context-bounded reads still queued, want 0", n)
+	}
+}
+
+func TestStatusWithContextLiveValues(t *testing.T) {
+	nc := &Conn{}
+	for _, want := range []Status{CONNECTED, RECONNECTING, CLOSED} {
+		nc.mu.Lock()
+		nc.changeConnStatus(want)
+		nc.mu.Unlock()
+		if got, err := nc.StatusWithContext(t.Context()); err != nil || got != want {
+			t.Fatalf("StatusWithContext returned (%v, %v), want (%v, nil)", got, err, want)
+		}
+	}
+}
+
+func TestStatusWithContextGivesUpWhileWriteLocked(t *testing.T) {
+	testReadGivesUpWhileWriteLocked(t, (*Conn).StatusWithContext, DISCONNECTED)
+}
+
+func TestStatusWithContextInvalidContext(t *testing.T) {
+	testReadInvalidContext(t, (*Conn).StatusWithContext, DISCONNECTED)
+}
+
+func TestStatusWithContextNoAllocUncontended(t *testing.T) {
+	testReadNoAllocUncontended(t, (*Conn).StatusWithContext, CONNECTED)
+}
+
+func TestStatusWaitsForWriter(t *testing.T) {
+	nc := &Conn{}
+	nc.status = CONNECTED
+	nc.mu.Lock()
+	got := make(chan Status, 1)
+	go func() { got <- nc.Status() }()
+	nc.changeConnStatus(CLOSED)
+	nc.mu.Unlock()
+	select {
+	case status := <-got:
+		if status != CLOSED {
+			t.Fatalf("Status returned %v, want %v", status, CLOSED)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Status did not return after the writer let go")
+	}
+	if n := queuedReads(nc); n != 0 {
+		t.Fatalf("%d context-bounded reads queued by Status, want 0", n)
+	}
+}
+
+func receiveStatuses(ch chan Status) (got []Status, closed bool) {
+	for {
+		select {
+		case s, ok := <-ch:
+			if !ok {
+				return got, true
+			}
+			got = append(got, s)
+		default:
+			return got, false
+		}
+	}
+}
+
+func checkStatuses(t *testing.T, name string, ch chan Status, wantClosed bool, want ...Status) {
+	t.Helper()
+	if got, closed := receiveStatuses(ch); closed != wantClosed || !slices.Equal(got, want) {
+		t.Fatalf("%s listener received %v (closed %v), want %v (closed %v)", name, got, closed, want, wantClosed)
+	}
+}
+
+func TestStatusListenersDoNotWaitForConnectionWriter(t *testing.T) {
+	nc, unlock := writeLockedConn(t, 1024)
+	registered := make(chan chan Status, 1)
+	go func() { registered <- nc.StatusChanged(RECONNECTING) }()
+	var ch chan Status
+	select {
+	case ch = <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StatusChanged did not return while a writer held the connection lock")
+	}
+	checkStatuses(t, "new", ch, false)
+
+	removed := make(chan struct{})
+	go func() {
+		defer close(removed)
+		nc.RemoveStatusListener(ch)
+		nc.RemoveStatusListener(ch)
+	}()
+	select {
+	case <-removed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RemoveStatusListener did not return while a writer held the connection lock")
+	}
+	checkStatuses(t, "removed", ch, true)
+	if nc.mu.TryRLock() {
+		nc.mu.RUnlock()
+		t.Fatal("the connection lock was free before its writer let go")
+	}
+	nc.changeConnStatus(RECONNECTING)
+	unlock()
+}
+
+func TestStatusListenersDuringWriterNotification(t *testing.T) {
+	nc := &Conn{}
+	nc.status = CONNECTED
+	all := nc.StatusChanged()
+	selected := nc.StatusChanged(RECONNECTING, CLOSED)
+	other := nc.StatusChanged(CLOSED)
+	removed := nc.StatusChanged()
+	closedByCaller := nc.StatusChanged(RECONNECTING, CLOSED)
+	close(closedByCaller)
+
+	nc.mu.Lock()
+	unlock := sync.OnceFunc(nc.mu.Unlock)
+	t.Cleanup(unlock)
+	nc.changeConnStatus(RECONNECTING)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		nc.RemoveStatusListener(removed)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RemoveStatusListener did not return while the writer held the connection lock")
+	}
+	nc.changeConnStatus(CONNECTED)
+	nc.changeConnStatus(DRAINING_PUBS)
+	nc.changeConnStatus(CLOSED)
+	unlock()
+
+	checkStatuses(t, "default", all, false, RECONNECTING, CONNECTED, CLOSED)
+	checkStatuses(t, "selected", selected, false, RECONNECTING, CLOSED)
+	checkStatuses(t, "other", other, false, CLOSED)
+	checkStatuses(t, "removed", removed, true, RECONNECTING)
+	nc.RemoveStatusListener(closedByCaller)
+}
+
+func TestStatusListenerChurnDuringNotification(t *testing.T) {
+	nc := &Conn{}
+	nc.status = CONNECTED
+	stable := nc.StatusChanged(CLOSED)
+	closedByCaller := nc.StatusChanged(RECONNECTING, CONNECTED)
+	close(closedByCaller)
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for range 200 {
+			nc.mu.Lock()
+			nc.changeConnStatus(RECONNECTING)
+			nc.changeConnStatus(CONNECTED)
+			nc.mu.Unlock()
+		}
+	}()
+	churnDone := make(chan error, 1)
+	go func() {
+		for range 200 {
+			ch := nc.StatusChanged(RECONNECTING)
+			nc.RemoveStatusListener(ch)
+			got, closed := receiveStatuses(ch)
+			if !closed {
+				churnDone <- errors.New("a removed listener was still open")
+				return
+			}
+			for _, s := range got {
+				if s != RECONNECTING {
+					churnDone <- fmt.Errorf("a listener for %v received %v", RECONNECTING, s)
+					return
+				}
+			}
+		}
+		churnDone <- nil
+	}()
+
+	select {
+	case <-writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer did not finish its transitions")
+	}
+	select {
+	case err := <-churnDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener registration and removal did not finish")
+	}
+	nc.mu.Lock()
+	nc.changeConnStatus(CLOSED)
+	nc.mu.Unlock()
+	checkStatuses(t, "stable", stable, false, CLOSED)
+	nc.RemoveStatusListener(closedByCaller)
+}
+
+func TestStatusListenerFullBufferDoesNotBlockWriter(t *testing.T) {
+	nc := &Conn{}
+	ch := nc.StatusChanged(RECONNECTING)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		nc.mu.Lock()
+		defer nc.mu.Unlock()
+		for range 12 {
+			nc.changeConnStatus(RECONNECTING)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer blocked on a full status listener")
+	}
+	checkStatuses(t, "full", ch, false,
+		RECONNECTING, RECONNECTING, RECONNECTING, RECONNECTING, RECONNECTING,
+		RECONNECTING, RECONNECTING, RECONNECTING, RECONNECTING, RECONNECTING)
 }
