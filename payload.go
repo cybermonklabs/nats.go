@@ -67,9 +67,16 @@ func (mu *connMutex) enqueueLocked(r *connRead) *connRead {
 	return r
 }
 
+// withLock runs serve once under the connection lock, or gives up when ctx
+// ends before serve runs. serve runs either on the caller's goroutine, which
+// then holds the read lock and readMu, or inside a writer's Unlock, which
+// holds the write lock and readMu. A nil error means that serve has run; a
+// non-nil error is ctx's error and means that serve has not run and never
+// will. serve must not block, take the connection lock or take readMu.
 func (mu *connMutex) withLock(ctx context.Context, serve func()) error {
 	mu.readMu.Lock()
-	// The writer may have left between the first try and readMu acquisition.
+	// The writer may have left between a caller's first try, if any, and
+	// readMu acquisition.
 	if mu.TryRLock() {
 		serve()
 		mu.RUnlock()
@@ -148,11 +155,6 @@ func (nc *Conn) StatusChangedWithContext(ctx context.Context, statuses ...Status
 		return nil, err
 	}
 	statuses, ch := newStatusListener(statuses)
-	if nc.mu.TryRLock() {
-		nc.registerStatusListeners(statuses, ch)
-		nc.mu.RUnlock()
-		return ch, nil
-	}
 	if err := nc.mu.withLock(ctx, func() { nc.registerStatusListeners(statuses, ch) }); err != nil {
 		return nil, err
 	}

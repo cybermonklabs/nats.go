@@ -7100,9 +7100,6 @@ func (nc *Conn) StatusChanged(statuses ...Status) chan Status {
 	return ch
 }
 
-// newStatusListener returns statuses, or the default statuses CONNECTED,
-// RECONNECTING, DISCONNECTED and CLOSED if there are none, and a channel for
-// them that buffers up to 10 events.
 func newStatusListener(statuses []Status) ([]Status, chan Status) {
 	if len(statuses) == 0 {
 		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}

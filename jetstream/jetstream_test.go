@@ -1167,14 +1167,14 @@ func awaitAtConnectionLock(t *testing.T, fn string) {
 	}
 }
 
-// TestConsumeCountsMissedHeartbeatsFromItsRequest checks that a consumer
-// reports missed heartbeats only after it has asked for messages, also when a
-// connection writer holds the connection lock as Consume starts. Consume
-// registers its status listener before it starts its heartbeat timer, and the
-// registration waits for that writer, so the timer starts after it. The test
-// runs on real time with the shortest PullHeartbeat, since a goroutine that
-// waits on the connection lock keeps a synctest clock from advancing.
-func TestConsumeCountsMissedHeartbeatsFromItsRequest(t *testing.T) {
+// TestConsumeCountsMissedHeartbeatsFromWriterRelease checks that a consumer
+// counts missed heartbeats from the time that a connection writer, which holds
+// the connection lock as Consume starts, lets go. Consume registers its status
+// listener before it starts its heartbeat timer, and the registration waits
+// for that writer, so the timer starts after it. The test runs on real time
+// with the shortest PullHeartbeat, since a goroutine that waits on the
+// connection lock keeps a synctest clock from advancing.
+func TestConsumeCountsMissedHeartbeatsFromWriterRelease(t *testing.T) {
 	const hb = 500 * time.Millisecond
 	tests := []struct {
 		name    string
@@ -1277,6 +1277,7 @@ func TestConsumeCountsMissedHeartbeatsFromItsRequest(t *testing.T) {
 					}
 				}
 			}
+			// Take the first request, whose time is not checked, so the pull check below gets the second.
 			nextRequest()
 			select {
 			case got := <-errs:

@@ -11,8 +11,8 @@ The fork changes these files of its upstream base:
 - CONTRIBUTING.md: adds the scoped fork-local sign-off exception.
 - README.md: documents MaxPayloadWithContext, StatusWithContext,
   StatusChangedWithContext and RemoveStatusListener.
-- jetstream/jetstream_test.go: tests that Consume reports missed heartbeats
-  only after it asks for messages while a connection writer holds the lock.
+- jetstream/jetstream_test.go: tests that Consume counts missed heartbeats
+  from the release of a connection writer that holds the lock as it starts.
 - js_test.go: tests that a legacy fetch ignores a reconnect that held its
   status listener's registration.
 - nats.go: Conn.mu is a connMutex instead of a sync.RWMutex; every Unlock
@@ -21,10 +21,11 @@ The fork changes these files of its upstream base:
   of their own, so RemoveStatusListener does not wait for a connection
   writer. StatusChanged takes its default statuses and channel size from a
   helper that StatusChangedWithContext shares.
-- nats_test.go: tests of the context-bounded reads and the status listeners.
 
 It adds these files:
 
 - NOTICE: this file.
 - payload.go: connMutex, MaxPayloadWithContext, StatusWithContext and
   StatusChangedWithContext.
+- payload_test.go: tests of the context-bounded reads and the status
+  listeners.
