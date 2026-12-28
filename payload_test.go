@@ -207,7 +207,7 @@ func testReadServedAtWriterUnlock[T comparable](t *testing.T, read func(*Conn, c
 func testReadServedBeforeContextEnded[T comparable](t *testing.T, read func(*Conn, context.Context) (T, error), set func(*Conn, T), want T) {
 	// The call's context holds it in its wait until the writer has served it and
 	// the context has ended, so the wait's select finds both of its cases ready
-	// and picks one at random; 64 calls run both cases.
+	// and picks one at random; 64 calls make it near-certain that both cases run.
 	for run := range 64 {
 		nc, unlock := writeLockedConn(t, 1024)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -611,6 +611,7 @@ func TestStatusChangedWithContextRegistersUnderReadLockOnFreeLock(t *testing.T) 
 	results := []<-chan readResult[chan Status]{startRead(ctx, nc, statusChangedWithContext)}
 	awaitBlocked(t, "(*Conn).registerStatusListeners(", "(*Mutex).Lock(")
 	if nc.mu.TryLock() {
+		// statMu goes first: Unlock takes readMu, which the registration holds while it waits for statMu.
 		releaseStatMu()
 		nc.mu.Unlock()
 		t.Fatal("a writer took the connection lock while a free-lock registration registered")
