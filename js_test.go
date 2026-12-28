@@ -18,11 +18,19 @@ package nats
 ////////////////////////////////////////////////////////////////////////////////
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestJetStreamReconnectErrorCallback(t *testing.T) {
@@ -330,4 +338,156 @@ func TestRewireOrderedSub(t *testing.T) {
 			t.Fatalf("unexpected protocol:\n got %q\nwant %q", got, want)
 		}
 	})
+}
+
+type fetchFrame struct {
+	subject, reply string
+	err            error
+}
+
+// newFetchConn returns a connected pull subscription whose connection writes
+// each publish at once to a protocol peer. The peer reports each PUB it gets.
+func newFetchConn(t *testing.T) (*Conn, *Subscription, <-chan fetchFrame) {
+	t.Helper()
+	client, peer := net.Pipe()
+	t.Cleanup(func() {
+		client.Close()
+		peer.Close()
+	})
+	u, err := url.Parse(DefaultURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc := &Conn{Opts: GetDefaultOptions(), conn: client, current: &Server{URL: u}, status: RECONNECTING}
+	nc.setup()
+	nc.newReaderWriter()
+	nc.bindToNewConn()
+	nc.info.MaxPayload = 1 << 20
+	nc.ps = &parseState{}
+	jsi := &jsSub{js: &js{nc: nc, opts: &jsOpts{wait: 5 * time.Second}}, pull: true, nms: "$JS.API.CONSUMER.MSG.NEXT.S.C", deliver: "_INBOX.fetch.*"}
+	sub, err := nc.subscribe(jsi.deliver, "", nil, make(chan *Msg, 8), nil, true, jsi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc.status = CONNECTED
+	nc.bw.limit = 1
+	frames := make(chan fetchFrame, 16)
+	go func() {
+		defer close(frames)
+		r := bufio.NewReader(peer)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			fields := strings.Fields(line)
+			if len(fields) != 4 || fields[0] != "PUB" {
+				frames <- fetchFrame{err: fmt.Errorf("unexpected protocol %q", line)}
+				return
+			}
+			size, err := strconv.Atoi(fields[3])
+			if err == nil {
+				_, err = io.CopyN(io.Discard, r, int64(size)+2)
+			}
+			if err != nil {
+				frames <- fetchFrame{err: fmt.Errorf("read the payload of %q: %w", line, err)}
+				return
+			}
+			frames <- fetchFrame{subject: fields[1], reply: fields[2]}
+		}
+	}()
+	return nc, sub, frames
+}
+
+// awaitAtConnectionLock returns once a goroutine whose stack holds fn waits
+// for the connection lock.
+func awaitAtConnectionLock(t *testing.T, fn string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	stack := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(stack, true)
+		if n == len(stack) {
+			stack = make([]byte, 2*len(stack))
+			continue
+		}
+		for _, trace := range strings.Split(string(stack[:n]), "\n\n") {
+			if strings.Contains(trace, fn) && strings.Contains(trace, "(*RWMutex).Lock(") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not wait for the connection lock within 5s", fn)
+		}
+		runtime.Gosched()
+	}
+}
+
+// TestLegacyFetchIgnoresAReconnectThatHeldItsRegistration checks that a legacy
+// fetch that starts while a reconnect holds the connection lock registers its
+// status listener after that reconnect. The reconnect's CONNECTED event then
+// does not reach the listener, and the healthy fetch returns its message
+// instead of ErrFetchDisconnected.
+func TestLegacyFetchIgnoresAReconnectThatHeldItsRegistration(t *testing.T) {
+	for _, fetch := range []string{"Fetch", "FetchBatch"} {
+		t.Run(fetch, func(t *testing.T) {
+			nc, sub, frames := newFetchConn(t)
+			nc.mu.Lock()
+			unlock := sync.OnceFunc(nc.mu.Unlock)
+			t.Cleanup(unlock)
+			nc.changeConnStatus(RECONNECTING)
+			result := make(chan readResult[[]*Msg], 1)
+			go func() {
+				var r readResult[[]*Msg]
+				if fetch == "Fetch" {
+					r.value, r.err = sub.Fetch(1, MaxWait(5*time.Second))
+				} else if mb, err := sub.FetchBatch(1, MaxWait(5*time.Second)); err != nil {
+					r.err = err
+				} else {
+					for msg := range mb.Messages() {
+						r.value = append(r.value, msg)
+					}
+					r.err = mb.Error()
+				}
+				result <- r
+			}()
+			awaitAtConnectionLock(t, "(*Subscription)."+fetch+"(")
+			nc.changeConnStatus(CONNECTED)
+			// A listener registered before the reconnect ended has its
+			// CONNECTED event now; waiting for the fetch to drop it makes the
+			// fetch's cancellation certain before the fetch can publish.
+			deadline := time.Now().Add(5 * time.Second)
+			for registeredListeners(nc) != 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("the fetch kept a status listener registered during the reconnect")
+				}
+				runtime.Gosched()
+			}
+			unlock()
+
+			var frame fetchFrame
+			select {
+			case frame = <-frames:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the fetch sent no pull request")
+			}
+			if frame.err != nil {
+				t.Fatal(frame.err)
+			}
+			if frame.subject != sub.jsi.nms {
+				t.Fatalf("the fetch published to %q, want %q", frame.subject, sub.jsi.nms)
+			}
+			if err := nc.parse(fmt.Appendf(nil, "MSG %s %d $JS.ACK.S.C.1.1.1.1.0 7\r\npayload\r\n", frame.reply, sub.sid)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case r := <-result:
+				if r.err != nil || len(r.value) != 1 || string(r.value[0].Data) != "payload" {
+					t.Fatalf("the fetch returned (%v, %v), want the stream message", r.value, r.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the fetch did not return within 5s of its message")
+			}
+		})
+	}
 }

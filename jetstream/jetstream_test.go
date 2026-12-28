@@ -14,8 +14,13 @@
 package jetstream
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1023,5 +1028,245 @@ func TestPushSubscriptionHeartbeatTimerDoesNotBlockStop(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("heartbeat timer callback deadlocked waiting on full errs channel while holding lock")
+	}
+}
+
+// stalledConn is the client end of a pipe to a fake server. A write that
+// takes a stall from stalls waits for its release first, and the connection
+// writer keeps the connection lock that it holds around the write.
+type stalledConn struct {
+	net.Conn
+	stalls chan writeStall
+}
+
+type writeStall struct {
+	held, release chan struct{}
+}
+
+// Dial lets the connection dial its own pipe end.
+func (c *stalledConn) Dial(string, string) (net.Conn, error) {
+	return c, nil
+}
+
+func (c *stalledConn) Write(b []byte) (int, error) {
+	select {
+	case s := <-c.stalls:
+		close(s.held)
+		<-s.release
+	default:
+	}
+	return c.Conn.Write(b)
+}
+
+// serverOp is a protocol line a fake server got, with the time it got it.
+type serverOp struct {
+	line string
+	at   time.Time
+}
+
+const idleHeartbeat = "NATS/1.0 100 Idle Heartbeat\r\n\r\n"
+
+// connectFakeServer connects to a fake server over a pipe. The server answers
+// PINGs and reports each SUB and PUB line it gets on the returned channel. It
+// sends an idle heartbeat to each subscription as soon as it gets the SUB, so
+// that a message handler runs while Consume is still setting up.
+func connectFakeServer(t *testing.T) (*nats.Conn, *stalledConn, <-chan serverOp) {
+	t.Helper()
+	client, server := net.Pipe()
+	conn := &stalledConn{Conn: client, stalls: make(chan writeStall, 1)}
+	ops := make(chan serverOp, 16)
+	go func() {
+		defer server.Close()
+		if _, err := io.WriteString(server, "INFO {\"server_id\":\"FAKE\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n"); err != nil {
+			return
+		}
+		br := bufio.NewReader(server)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			args := strings.Fields(line)
+			if len(args) == 0 {
+				continue
+			}
+			switch args[0] {
+			case "PING":
+				_, err = io.WriteString(server, "PONG\r\n")
+			case "SUB", "PUB":
+				select {
+				case ops <- serverOp{line, time.Now()}:
+				default:
+				}
+				if args[0] == "SUB" {
+					// SUB <subject> [queue] <sid>
+					_, err = fmt.Fprintf(server, "HMSG %s %s %d %d\r\n%s\r\n",
+						args[1], args[len(args)-1], len(idleHeartbeat), len(idleHeartbeat), idleHeartbeat)
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	nc, err := nats.Connect(nats.DefaultURL, nats.SetCustomDialer(conn), nats.NoReconnect())
+	if err != nil {
+		server.Close()
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	return nc, conn, ops
+}
+
+// holdWriter returns once a connection writer waits in a write to the fake
+// server while it holds the connection lock, and a function that lets the
+// write go on.
+func holdWriter(t *testing.T, nc *nats.Conn, conn *stalledConn) func() {
+	t.Helper()
+	stall := writeStall{held: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(stall.release) })
+	t.Cleanup(release)
+	conn.stalls <- stall
+	if err := nc.Publish("hold", nil); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	select {
+	case <-stall.held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("No connection writer started a write")
+	}
+	return release
+}
+
+// TestConsumeCountsMissedHeartbeatsFromItsRequest checks that a consumer
+// reports missed heartbeats only after it has asked for messages, also when a
+// connection writer holds the connection lock as Consume starts. Consume
+// registers its status listener before it starts its heartbeat timer, and the
+// registration waits for that writer, so the timer starts after it. The test
+// runs on real time with the shortest PullHeartbeat, since a goroutine that
+// waits on the connection lock keeps a synctest clock from advancing.
+func TestConsumeCountsMissedHeartbeatsFromItsRequest(t *testing.T) {
+	const hb = 500 * time.Millisecond
+	tests := []struct {
+		name    string
+		consume func(*jetStream, ConsumeErrHandler) (ConsumeContext, error)
+		// request starts the protocol line that asks the server for messages.
+		request string
+		// pull reports whether a missed heartbeat sends a new pull request.
+		pull bool
+	}{
+		{
+			name: "pull",
+			consume: func(js *jetStream, onErr ConsumeErrHandler) (ConsumeContext, error) {
+				c := &pullConsumer{js: js, stream: "S", name: "C"}
+				c.info.Store(&ConsumerInfo{Stream: "S", Name: "C"})
+				return c.Consume(func(Msg) {}, PullHeartbeat(hb), onErr)
+			},
+			request: "PUB $JS.API.CONSUMER.MSG.NEXT.S.C ",
+			pull:    true,
+		},
+		{
+			name: "push",
+			consume: func(js *jetStream, onErr ConsumeErrHandler) (ConsumeContext, error) {
+				c := &pushConsumer{js: js, stream: "S", name: "C"}
+				c.info.Store(&ConsumerInfo{Stream: "S", Name: "C", Config: ConsumerConfig{DeliverSubject: "deliver.C", IdleHeartbeat: hb}})
+				return c.Consume(func(Msg) {}, onErr)
+			},
+			request: "SUB deliver.C ",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			nc, conn, ops := connectFakeServer(t)
+			js, err := New(nc)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			type consumeErr struct {
+				err error
+				at  time.Time
+			}
+			errs := make(chan consumeErr, 16)
+			onErr := ConsumeErrHandler(func(_ ConsumeContext, err error) {
+				select {
+				case errs <- consumeErr{err, time.Now()}:
+				default:
+				}
+			})
+
+			release := holdWriter(t, nc, conn)
+			var cc ConsumeContext
+			var ccErr error
+			consumed := make(chan struct{})
+			go func() {
+				defer close(consumed)
+				cc, ccErr = test.consume(js.(*jetStream), onErr)
+			}()
+			t.Cleanup(func() {
+				release()
+				select {
+				case <-consumed:
+					if cc != nil {
+						cc.Stop()
+					}
+				case <-time.After(5 * time.Second):
+				}
+			})
+
+			// The writer holds Consume up for longer than the two heartbeat
+			// intervals after which a timer started before the writer let go
+			// would report missed heartbeats.
+			time.Sleep(3 * hb)
+			select {
+			case <-consumed:
+				t.Fatalf("Consume returned while a connection writer held the connection lock: %v", ccErr)
+			default:
+			}
+			release()
+			select {
+			case <-consumed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Consume did not return once the connection writer let go")
+			}
+			if ccErr != nil {
+				t.Fatalf("Unexpected error: %v", ccErr)
+			}
+
+			nextRequest := func() time.Time {
+				t.Helper()
+				timeout := time.After(5 * time.Second)
+				for {
+					select {
+					case op := <-ops:
+						if strings.HasPrefix(op.line, test.request) {
+							return op.at
+						}
+					case <-timeout:
+						t.Fatalf("The server got no %q", test.request)
+					}
+				}
+			}
+			requested := nextRequest()
+			select {
+			case got := <-errs:
+				if !errors.Is(got.err, ErrNoHeartbeat) {
+					t.Fatalf("Expected error: %v; got: %v", ErrNoHeartbeat, got.err)
+				}
+				// Missed heartbeats are reported two intervals after the
+				// request; one of them is left for the request to reach the
+				// server.
+				if d := got.at.Sub(requested); d < hb {
+					t.Errorf("Missed heartbeats reported %v after the server got %q; want at least %v", d, test.request, hb)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Missed heartbeats were not reported")
+			}
+			if test.pull {
+				if d := nextRequest().Sub(requested); d < hb {
+					t.Errorf("Second pull request sent %v after the initial one; want at least %v", d, hb)
+				}
+			}
+		})
 	}
 }

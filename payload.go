@@ -18,6 +18,10 @@ import (
 	"sync"
 )
 
+// connMutex hands queued context reads and status-listener registrations the
+// writer's committed state before releasing the write lock. readMu may nest
+// under that lock; a reader holding readMu may only try the connection lock
+// without blocking, never wait for it.
 type connMutex struct {
 	sync.RWMutex
 	readMu sync.Mutex
@@ -30,6 +34,8 @@ type connRead struct {
 	nc         *Conn
 	ready      chan struct{}
 	snapshot   connSnapshot
+	statuses   []Status
+	listener   chan Status
 }
 
 type connSnapshot struct {
@@ -40,7 +46,11 @@ type connSnapshot struct {
 func (mu *connMutex) Unlock() {
 	mu.readMu.Lock()
 	for r := mu.head; r != nil; r = r.next {
-		r.snapshot = r.nc.snapshotLocked()
+		if r.listener != nil {
+			r.nc.registerStatusListeners(r.statuses, r.listener)
+		} else {
+			r.snapshot = r.nc.snapshotLocked()
+		}
 		close(r.ready)
 	}
 	mu.head, mu.tail = nil, nil
@@ -48,6 +58,46 @@ func (mu *connMutex) Unlock() {
 	// already available for reading.
 	mu.RWMutex.Unlock()
 	mu.readMu.Unlock()
+}
+
+func (mu *connMutex) enqueueLocked(r *connRead) *connRead {
+	r.prev = mu.tail
+	if mu.tail == nil {
+		mu.head = r
+	} else {
+		mu.tail.next = r
+	}
+	mu.tail = r
+	return r
+}
+
+func (mu *connMutex) await(ctx context.Context, r *connRead) error {
+	select {
+	case <-r.ready:
+		return nil
+	case <-ctx.Done():
+		mu.readMu.Lock()
+		// Unlock has already detached a served entry from the queue, and its
+		// stale links must not be written back.
+		select {
+		case <-r.ready:
+			mu.readMu.Unlock()
+			return nil
+		default:
+		}
+		if r.prev == nil {
+			mu.head = r.next
+		} else {
+			r.prev.next = r.next
+		}
+		if r.next == nil {
+			mu.tail = r.prev
+		} else {
+			r.next.prev = r.prev
+		}
+		mu.readMu.Unlock()
+		return ctx.Err()
+	}
 }
 
 // MaxPayloadWithContext returns the server's current message payload size
@@ -66,6 +116,48 @@ func (nc *Conn) MaxPayloadWithContext(ctx context.Context) (int64, error) {
 func (nc *Conn) StatusWithContext(ctx context.Context) (Status, error) {
 	s, err := nc.readWithContext(ctx)
 	return s.status, err
+}
+
+// StatusChangedWithContext registers a channel for the given connection status
+// changes, or returns the context error if the connection lock stays
+// unavailable until the context ends. If no statuses are provided, defaults
+// are used: CONNECTED, RECONNECTING, DISCONNECTED, CLOSED. A nil context
+// returns ErrInvalidContext. A listener that a releasing writer registered
+// before the call gave up is returned without an error.
+func (nc *Conn) StatusChangedWithContext(ctx context.Context, statuses ...Status) (chan Status, error) {
+	if ctx == nil {
+		return nil, ErrInvalidContext
+	}
+	if nc == nil {
+		return nil, ErrInvalidConnection
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(statuses) == 0 {
+		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}
+	}
+	ch := make(chan Status, 10)
+	if nc.mu.TryRLock() {
+		nc.registerStatusListeners(statuses, ch)
+		nc.mu.RUnlock()
+		return ch, nil
+	}
+	mu := &nc.mu
+	mu.readMu.Lock()
+	// The writer may have left between the first try and readMu acquisition.
+	if mu.TryRLock() {
+		nc.registerStatusListeners(statuses, ch)
+		mu.RUnlock()
+		mu.readMu.Unlock()
+		return ch, nil
+	}
+	r := mu.enqueueLocked(&connRead{nc: nc, ready: make(chan struct{}), statuses: statuses, listener: ch})
+	mu.readMu.Unlock()
+	if err := mu.await(ctx, r); err != nil {
+		return nil, err
+	}
+	return ch, nil
 }
 
 func (nc *Conn) readWithContext(ctx context.Context) (connSnapshot, error) {
@@ -93,45 +185,17 @@ func (nc *Conn) snapshotLocked() connSnapshot {
 func (nc *Conn) waitForSnapshot(ctx context.Context) (connSnapshot, error) {
 	mu := &nc.mu
 	mu.readMu.Lock()
+	// The writer may have left between the first try and readMu acquisition.
 	if mu.TryRLock() {
 		s := nc.snapshotLocked()
 		mu.RUnlock()
 		mu.readMu.Unlock()
 		return s, nil
 	}
-	r := &connRead{prev: mu.tail, nc: nc, ready: make(chan struct{})}
-	if mu.tail == nil {
-		mu.head = r
-	} else {
-		mu.tail.next = r
-	}
-	mu.tail = r
+	r := mu.enqueueLocked(&connRead{nc: nc, ready: make(chan struct{})})
 	mu.readMu.Unlock()
-
-	select {
-	case <-r.ready:
-		return r.snapshot, nil
-	case <-ctx.Done():
-		mu.readMu.Lock()
-		// Unlock has already detached a served read from the queue, and its
-		// stale links must not be written back.
-		select {
-		case <-r.ready:
-			mu.readMu.Unlock()
-			return r.snapshot, nil
-		default:
-		}
-		if r.prev == nil {
-			mu.head = r.next
-		} else {
-			r.prev.next = r.next
-		}
-		if r.next == nil {
-			mu.tail = r.prev
-		} else {
-			r.next.prev = r.prev
-		}
-		mu.readMu.Unlock()
-		return connSnapshot{}, ctx.Err()
+	if err := mu.await(ctx, r); err != nil {
+		return connSnapshot{}, err
 	}
+	return r.snapshot, nil
 }
