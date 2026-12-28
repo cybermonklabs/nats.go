@@ -442,6 +442,7 @@ msg, err := sub.NextMsgWithContext(ctx)
 `Conn.MaxPayloadWithContext(ctx)`, `Conn.StatusWithContext(ctx)` and `Conn.StatusChangedWithContext(ctx, statuses...)` read the live server payload limit and connection status, or register a status listener, within the context's lifetime.
 They return the context error if the connection lock stays unavailable until the call gives up.
 A value or registration already supplied by a releasing writer before the call gives up is returned without an error, even if the context is canceled concurrently.
+A channel that `StatusChangedWithContext` registers buffers up to 10 events, as `StatusChanged`'s does, and drops further events while it is full; it stays registered and open, also after the connection closes, until `RemoveStatusListener` removes it.
 The existing `MaxPayload()`, `Status()` and `StatusChanged(...)` methods continue to wait on the connection lock without a context bound.
 
 `RemoveStatusListener` unregisters and closes a listener channel without waiting for a connection writer.

@@ -126,7 +126,10 @@ func (nc *Conn) StatusWithContext(ctx context.Context) (Status, error) {
 // unavailable until the context ends. If no statuses are provided, defaults
 // are used: CONNECTED, RECONNECTING, DISCONNECTED, CLOSED. A nil context
 // returns ErrInvalidContext. A listener that a releasing writer registered
-// before the call gave up is returned without an error.
+// before the call gave up is returned without an error. As with StatusChanged,
+// the channel buffers up to 10 events; further events are dropped while it is
+// full. It stays registered, and is not closed when the connection closes,
+// until it is removed with RemoveStatusListener.
 func (nc *Conn) StatusChangedWithContext(ctx context.Context, statuses ...Status) (chan Status, error) {
 	if ctx == nil {
 		return nil, ErrInvalidContext
