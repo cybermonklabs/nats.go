@@ -1,0 +1,26 @@
+github.com/cybermonklabs/nats.go
+Copyright The NATS Authors
+
+This is a fork of github.com/nats-io/nats.go, licensed under the Apache
+License, Version 2.0 (see LICENSE). Its upstream base is commit
+3817e088bf1f8c7d60ff842c323339dad71d2be5.
+
+The fork changes these files of its upstream base:
+
+- CLAUDE.md: the sign-off rule names the scoped fork-local exception.
+- CONTRIBUTING.md: adds the scoped fork-local sign-off exception.
+- README.md: documents MaxPayloadWithContext, StatusWithContext,
+  StatusChangedWithContext and RemoveStatusListener.
+- jetstream/jetstream_test.go: tests that Consume reports missed heartbeats
+  only after it asks for messages while a connection writer holds the lock.
+- js_test.go: tests that a legacy fetch ignores a reconnect that held its
+  status listener's registration.
+- nats.go: status listeners have a lock of their own, so RemoveStatusListener
+  does not wait for a connection writer.
+- nats_test.go: tests of the context-bounded reads and the status listeners.
+
+It adds these files:
+
+- NOTICE: this file.
+- payload.go: MaxPayloadWithContext, StatusWithContext and
+  StatusChangedWithContext.

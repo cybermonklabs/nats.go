@@ -10,6 +10,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Changed in github.com/cybermonklabs/nats.go, a fork of
+// github.com/nats-io/nats.go. NOTICE lists the files that the fork changes.
 
 package nats
 
