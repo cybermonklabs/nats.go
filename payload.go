@@ -70,11 +70,11 @@ func (mu *connMutex) enqueueLocked(r *connRead) *connRead {
 // withLock runs serve once under the connection lock and returns nil, or
 // returns ctx's error, and then serve has not run and never will. serve runs
 // either on the caller's goroutine, which then holds the read lock and readMu,
-// or inside a writer's Unlock, which holds the write lock and readMu. A caller
-// that finds the lock held queues its entry for that Unlock, and ctx wins only
-// when the caller unlinks the entry before the writer reaches it. serve may
-// wait only for locks ordered after readMu, such as statMu, never for the
-// connection lock or readMu.
+// or inside a writer's Unlock, which holds the write lock and readMu. When
+// TryRLock fails under readMu, the caller queues its entry for the next
+// writer's Unlock, and ctx wins only when the caller unlinks the entry before
+// that writer reaches it. serve may wait only for locks ordered after readMu,
+// such as statMu, never for the connection lock or readMu.
 func (mu *connMutex) withLock(ctx context.Context, serve func()) error {
 	mu.readMu.Lock()
 	// The writer may have left between a caller's first try, if any, and

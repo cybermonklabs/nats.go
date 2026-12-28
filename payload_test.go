@@ -149,6 +149,15 @@ func (c heldContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+// holdContext returns parent with a Done that blocks until release is called.
+func holdContext(t *testing.T, parent context.Context) (ctx context.Context, release func()) {
+	t.Helper()
+	ch := make(chan struct{})
+	release = sync.OnceFunc(func() { close(ch) })
+	t.Cleanup(release)
+	return heldContext{Context: parent, release: ch}, release
+}
+
 func testReadServedAtWriterUnlock[T comparable](t *testing.T, read func(*Conn, context.Context) (T, error), set func(*Conn, T), served, next T) {
 	nc, unlockFirst := writeLockedConn(t, 1024)
 	result := startRead(t.Context(), nc, read)
@@ -195,24 +204,23 @@ func testReadServedAtWriterUnlock[T comparable](t *testing.T, read func(*Conn, c
 	}
 }
 
-func testReadServedBeforeContextEnded[T any](t *testing.T, read func(*Conn, context.Context) (T, error), write func(*Conn), check func(*testing.T, *Conn, T)) {
+func testReadServedBeforeContextEnded[T comparable](t *testing.T, read func(*Conn, context.Context) (T, error), set func(*Conn, T), want T) {
+	// The call's context holds it in its wait until the writer has served it and
+	// the context has ended, so the wait's select finds both of its cases ready
+	// and picks one at random; 64 calls run both cases.
 	for run := range 64 {
 		nc, unlock := writeLockedConn(t, 1024)
 		ctx, cancel := context.WithCancel(t.Context())
-		release := make(chan struct{})
-		letGo := sync.OnceFunc(func() { close(release) })
-		t.Cleanup(letGo)
-		result := startRead(heldContext{Context: ctx, release: release}, nc, read)
+		held, release := holdContext(t, ctx)
+		result := startRead(held, nc, read)
 		awaitQueuedReads(t, nc, 1, time.After(5*time.Second))
-		write(nc)
+		set(nc, want)
 		unlock()
 		cancel()
-		letGo()
-		r := awaitRead(t, result)
-		if r.err != nil {
-			t.Fatalf("call %d returned %v after the writer served it, with %d status listeners registered; want no error", run, r.err, registeredListeners(nc))
+		release()
+		if r := awaitRead(t, result); r.err != nil || r.value != want {
+			t.Fatalf("call %d returned (%v, %v) after the writer served it, want (%v, nil)", run, r.value, r.err, want)
 		}
-		check(t, nc, r.value)
 	}
 }
 
@@ -344,6 +352,10 @@ func TestMaxPayloadWithContextServedAtWriterUnlock(t *testing.T) {
 	testReadServedAtWriterUnlock(t, (*Conn).MaxPayloadWithContext, setMaxPayload, 4096, 8192)
 }
 
+func TestMaxPayloadWithContextServedBeforeContextEnded(t *testing.T) {
+	testReadServedBeforeContextEnded(t, (*Conn).MaxPayloadWithContext, setMaxPayload, 4096)
+}
+
 func TestMaxPayloadWithContextGivesUpWhileWriteLocked(t *testing.T) {
 	testReadGivesUpWhileWriteLocked(t, (*Conn).MaxPayloadWithContext, 0)
 }
@@ -447,6 +459,10 @@ func TestMaxPayloadWaitsForWriter(t *testing.T) {
 
 func TestStatusWithContextServedAtWriterUnlock(t *testing.T) {
 	testReadServedAtWriterUnlock(t, (*Conn).StatusWithContext, (*Conn).changeConnStatus, RECONNECTING, CLOSED)
+}
+
+func TestStatusWithContextServedBeforeContextEnded(t *testing.T) {
+	testReadServedBeforeContextEnded(t, (*Conn).StatusWithContext, (*Conn).changeConnStatus, RECONNECTING)
 }
 
 func TestStatusWithContextLiveValues(t *testing.T) {
@@ -565,47 +581,42 @@ func TestStatusChangedWithContextGivesUpWhileWriteLocked(t *testing.T) {
 	testReadGivesUpWhileWriteLocked(t, statusChangedWithContext, nil)
 }
 
-// TestWithContextCallsReturnServedResultsAfterContextEnds checks that a call
-// that a releasing writer served returns what it was served, with no error,
-// although its context ended before the call woke. The call's context holds
-// it in its wait until both have happened, so the wait's select finds both of
-// its cases ready and picks one at random; each row makes 64 calls so that
-// both cases run.
-func TestWithContextCallsReturnServedResultsAfterContextEnds(t *testing.T) {
-	t.Run("MaxPayloadWithContext", func(t *testing.T) {
-		testReadServedBeforeContextEnded(t, (*Conn).MaxPayloadWithContext,
-			func(nc *Conn) { nc.info.MaxPayload = 4096 },
-			func(t *testing.T, _ *Conn, limit int64) {
-				if limit != 4096 {
-					t.Fatalf("MaxPayloadWithContext returned %d, want 4096", limit)
-				}
-			})
-	})
-	t.Run("StatusWithContext", func(t *testing.T) {
-		testReadServedBeforeContextEnded(t, (*Conn).StatusWithContext,
-			func(nc *Conn) { nc.changeConnStatus(RECONNECTING) },
-			func(t *testing.T, _ *Conn, status Status) {
-				if status != RECONNECTING {
-					t.Fatalf("StatusWithContext returned %v, want %v", status, RECONNECTING)
-				}
-			})
-	})
-	t.Run("StatusChangedWithContext", func(t *testing.T) {
-		testReadServedBeforeContextEnded(t, statusChangedWithContext,
-			func(*Conn) {},
-			func(t *testing.T, nc *Conn, ch chan Status) {
-				if ch == nil {
-					t.Fatal("StatusChangedWithContext returned no listener")
-				}
-				if n := registeredListeners(nc); n != 1 {
-					t.Fatalf("%d status listeners registered, want only the returned one", n)
-				}
-				nc.mu.Lock()
-				nc.changeConnStatus(CLOSED)
-				nc.mu.Unlock()
-				checkStatuses(t, "returned", ch, false, CLOSED)
-			})
-	})
+// TestStatusChangedWithContextServedBeforeContextEnded makes 64 registrations
+// for the reason that testReadServedBeforeContextEnded gives.
+func TestStatusChangedWithContextServedBeforeContextEnded(t *testing.T) {
+	for range 64 {
+		nc, unlock := writeLockedConn(t, 1024)
+		ctx, cancel := context.WithCancel(t.Context())
+		held, release := holdContext(t, ctx)
+		results := queueRegistrations(t, nc, held)
+		unlock()
+		cancel()
+		release()
+		checkServedRegistrations(t, nc, results, 0)
+	}
+}
+
+// TestStatusChangedWithContextRegistersUnderReadLockOnFreeLock checks that a
+// registration on a free connection lock keeps the read lock while it
+// registers, so that no writer takes the lock in the middle of it. The test
+// holds statMu so that the registration waits inside its serve.
+func TestStatusChangedWithContextRegistersUnderReadLockOnFreeLock(t *testing.T) {
+	nc := &Conn{}
+	nc.status = CONNECTED
+	nc.statMu.Lock()
+	releaseStatMu := sync.OnceFunc(nc.statMu.Unlock)
+	t.Cleanup(releaseStatMu)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := []<-chan readResult[chan Status]{startRead(ctx, nc, statusChangedWithContext)}
+	awaitBlocked(t, "(*Conn).registerStatusListeners(", "(*Mutex).Lock(")
+	if nc.mu.TryLock() {
+		releaseStatMu()
+		nc.mu.Unlock()
+		t.Fatal("a writer took the connection lock while a free-lock registration registered")
+	}
+	releaseStatMu()
+	checkServedRegistrations(t, nc, results, 0)
 }
 
 // TestStatusChangedWithContextRegistersAtWriterCommitWithoutMidTransitionEvents
@@ -616,10 +627,7 @@ func TestWithContextCallsReturnServedResultsAfterContextEnds(t *testing.T) {
 // that event.
 func TestStatusChangedWithContextRegistersAtWriterCommitWithoutMidTransitionEvents(t *testing.T) {
 	nc, unlock := writeLockedConn(t, 1024)
-	release := make(chan struct{})
-	letGo := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(letGo)
-	ctx := heldContext{Context: t.Context(), release: release}
+	ctx, release := holdContext(t, t.Context())
 	result := startRead(ctx, nc, func(c *Conn, ctx context.Context) (chan Status, error) {
 		return c.StatusChangedWithContext(ctx, RECONNECTING, CONNECTED)
 	})
@@ -629,7 +637,7 @@ func TestStatusChangedWithContextRegistersAtWriterCommitWithoutMidTransitionEven
 	nc.mu.Lock()
 	nc.changeConnStatus(CONNECTED)
 	nc.mu.Unlock()
-	letGo()
+	release()
 	r := awaitRead(t, result)
 	if r.err != nil || r.value == nil {
 		t.Fatalf("StatusChangedWithContext returned (%v, %v), want non-nil channel and nil error", r.value, r.err)
@@ -655,7 +663,7 @@ func checkServedRegistrations(t *testing.T, nc *Conn, results []<-chan readResul
 	for k, i := range live {
 		r := awaitRead(t, results[i])
 		if r.err != nil || r.value == nil {
-			t.Fatalf("registration %d returned (%v, %v), want its listener and no error", i, r.value, r.err)
+			t.Fatalf("registration %d returned (%v, %v) with %d status listeners registered, want its listener and no error", i, r.value, r.err, registeredListeners(nc))
 		}
 		listeners[k] = r.value
 	}
