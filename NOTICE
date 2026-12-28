@@ -28,4 +28,5 @@ It adds these files:
 - payload.go: connMutex, MaxPayloadWithContext, StatusWithContext and
   StatusChangedWithContext.
 - payload_test.go: tests of the context-bounded reads and the status
-  listeners.
+  listeners. New fork tests of the root package go here, also those of
+  nats.go code, so that nats_test.go stays as upstream has it.
