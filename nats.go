@@ -688,15 +688,14 @@ type Conn struct {
 	// each of these may be acquired while holding any of the ones to its
 	// left, and none of them may be acquired while holding one to its
 	// right. See connMutex for the nonblocking readMu exception.
-	ssid    int64
-	subsMu  sync.RWMutex
-	subs    map[int64]*Subscription
-	ach     *asyncCallbacksHandler
-	pongs   []chan struct{}
-	scratch [scratchSize]byte
-	status  Status
-	// statMu protects statListeners; nc.mu orders status transitions and events.
-	statMu        sync.Mutex
+	ssid          int64
+	subsMu        sync.RWMutex
+	subs          map[int64]*Subscription
+	ach           *asyncCallbacksHandler
+	pongs         []chan struct{}
+	scratch       [scratchSize]byte
+	status        Status
+	statMu        sync.Mutex // protects statListeners; nc.mu orders status transitions and events
 	statListeners map[Status]map[chan Status]struct{}
 	initc         bool // true if the connection is performing the initial connect
 	err           error
@@ -7094,14 +7093,21 @@ func (nc *Conn) GetClientID() (uint64, error) {
 // It stays registered, and is not closed when the connection closes, until it is
 // removed with RemoveStatusListener.
 func (nc *Conn) StatusChanged(statuses ...Status) chan Status {
-	if len(statuses) == 0 {
-		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}
-	}
-	ch := make(chan Status, 10)
+	statuses, ch := newStatusListener(statuses)
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
 	nc.registerStatusListeners(statuses, ch)
 	return ch
+}
+
+// newStatusListener returns statuses, or the default statuses CONNECTED,
+// RECONNECTING, DISCONNECTED and CLOSED if there are none, and a channel for
+// them that buffers up to 10 events.
+func newStatusListener(statuses []Status) ([]Status, chan Status) {
+	if len(statuses) == 0 {
+		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}
+	}
+	return statuses, make(chan Status, 10)
 }
 
 // RemoveStatusListener unregisters ch from all statuses and closes it.
@@ -7123,6 +7129,10 @@ func closeStatusListener(ch chan Status) {
 	close(ch)
 }
 
+// registerStatusListeners registers ch for each of statuses. It takes
+// nc.statMu. The caller holds nc.mu, or serves a registration queued for the
+// connection writer's Unlock, so that the registration falls between status
+// transitions.
 func (nc *Conn) registerStatusListeners(statuses []Status, ch chan Status) {
 	nc.statMu.Lock()
 	defer nc.statMu.Unlock()

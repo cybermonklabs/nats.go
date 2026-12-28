@@ -34,11 +34,8 @@ type connMutex struct {
 
 type connRead struct {
 	prev, next *connRead
-	nc         *Conn
 	ready      chan struct{}
-	snapshot   connSnapshot
-	statuses   []Status
-	listener   chan Status
+	serve      func()
 }
 
 type connSnapshot struct {
@@ -49,11 +46,7 @@ type connSnapshot struct {
 func (mu *connMutex) Unlock() {
 	mu.readMu.Lock()
 	for r := mu.head; r != nil; r = r.next {
-		if r.listener != nil {
-			r.nc.registerStatusListeners(r.statuses, r.listener)
-		} else {
-			r.snapshot = r.nc.snapshotLocked()
-		}
+		r.serve()
 		close(r.ready)
 	}
 	mu.head, mu.tail = nil, nil
@@ -72,6 +65,20 @@ func (mu *connMutex) enqueueLocked(r *connRead) *connRead {
 	}
 	mu.tail = r
 	return r
+}
+
+func (mu *connMutex) withLock(ctx context.Context, serve func()) error {
+	mu.readMu.Lock()
+	// The writer may have left between the first try and readMu acquisition.
+	if mu.TryRLock() {
+		serve()
+		mu.RUnlock()
+		mu.readMu.Unlock()
+		return nil
+	}
+	r := mu.enqueueLocked(&connRead{ready: make(chan struct{}), serve: serve})
+	mu.readMu.Unlock()
+	return mu.await(ctx, r)
 }
 
 func (mu *connMutex) await(ctx context.Context, r *connRead) error {
@@ -140,27 +147,13 @@ func (nc *Conn) StatusChangedWithContext(ctx context.Context, statuses ...Status
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(statuses) == 0 {
-		statuses = []Status{CONNECTED, RECONNECTING, DISCONNECTED, CLOSED}
-	}
-	ch := make(chan Status, 10)
+	statuses, ch := newStatusListener(statuses)
 	if nc.mu.TryRLock() {
 		nc.registerStatusListeners(statuses, ch)
 		nc.mu.RUnlock()
 		return ch, nil
 	}
-	mu := &nc.mu
-	mu.readMu.Lock()
-	// The writer may have left between the first try and readMu acquisition.
-	if mu.TryRLock() {
-		nc.registerStatusListeners(statuses, ch)
-		mu.RUnlock()
-		mu.readMu.Unlock()
-		return ch, nil
-	}
-	r := mu.enqueueLocked(&connRead{nc: nc, ready: make(chan struct{}), statuses: statuses, listener: ch})
-	mu.readMu.Unlock()
-	if err := mu.await(ctx, r); err != nil {
+	if err := nc.mu.withLock(ctx, func() { nc.registerStatusListeners(statuses, ch) }); err != nil {
 		return nil, err
 	}
 	return ch, nil
@@ -181,27 +174,13 @@ func (nc *Conn) readWithContext(ctx context.Context) (connSnapshot, error) {
 		nc.mu.RUnlock()
 		return s, nil
 	}
-	return nc.waitForSnapshot(ctx)
+	var s connSnapshot
+	if err := nc.mu.withLock(ctx, func() { s = nc.snapshotLocked() }); err != nil {
+		return connSnapshot{}, err
+	}
+	return s, nil
 }
 
 func (nc *Conn) snapshotLocked() connSnapshot {
 	return connSnapshot{maxPayload: nc.info.MaxPayload, status: nc.status}
-}
-
-func (nc *Conn) waitForSnapshot(ctx context.Context) (connSnapshot, error) {
-	mu := &nc.mu
-	mu.readMu.Lock()
-	// The writer may have left between the first try and readMu acquisition.
-	if mu.TryRLock() {
-		s := nc.snapshotLocked()
-		mu.RUnlock()
-		mu.readMu.Unlock()
-		return s, nil
-	}
-	r := mu.enqueueLocked(&connRead{nc: nc, ready: make(chan struct{})})
-	mu.readMu.Unlock()
-	if err := mu.await(ctx, r); err != nil {
-		return connSnapshot{}, err
-	}
-	return r.snapshot, nil
 }

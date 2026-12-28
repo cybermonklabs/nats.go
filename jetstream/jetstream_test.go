@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1142,6 +1143,30 @@ func holdWriter(t *testing.T, nc *nats.Conn, conn *stalledConn) func() {
 	return release
 }
 
+// awaitAtConnectionLock returns once a goroutine whose stack holds fn waits
+// for the connection lock.
+func awaitAtConnectionLock(t *testing.T, fn string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	stack := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(stack, true)
+		if n == len(stack) {
+			stack = make([]byte, 2*len(stack))
+			continue
+		}
+		for _, trace := range strings.Split(string(stack[:n]), "\n\n") {
+			if strings.Contains(trace, fn) && strings.Contains(trace, "(*RWMutex).Lock(") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not wait for the connection lock within 5s", fn)
+		}
+		runtime.Gosched()
+	}
+}
+
 // TestConsumeCountsMissedHeartbeatsFromItsRequest checks that a consumer
 // reports missed heartbeats only after it has asked for messages, also when a
 // connection writer holds the connection lock as Consume starts. Consume
@@ -1217,6 +1242,7 @@ func TestConsumeCountsMissedHeartbeatsFromItsRequest(t *testing.T) {
 				}
 			})
 
+			awaitAtConnectionLock(t, "Consumer).Consume(")
 			// The writer holds Consume up for longer than the two heartbeat
 			// intervals after which a timer started before the writer let go
 			// would report missed heartbeats.
@@ -1226,6 +1252,7 @@ func TestConsumeCountsMissedHeartbeatsFromItsRequest(t *testing.T) {
 				t.Fatalf("Consume returned while a connection writer held the connection lock: %v", ccErr)
 			default:
 			}
+			released := time.Now()
 			release()
 			select {
 			case <-consumed:
@@ -1250,24 +1277,21 @@ func TestConsumeCountsMissedHeartbeatsFromItsRequest(t *testing.T) {
 					}
 				}
 			}
-			requested := nextRequest()
+			nextRequest()
 			select {
 			case got := <-errs:
 				if !errors.Is(got.err, ErrNoHeartbeat) {
 					t.Fatalf("Expected error: %v; got: %v", ErrNoHeartbeat, got.err)
 				}
-				// Missed heartbeats are reported two intervals after the
-				// request; one of them is left for the request to reach the
-				// server.
-				if d := got.at.Sub(requested); d < hb {
-					t.Errorf("Missed heartbeats reported %v after the server got %q; want at least %v", d, test.request, hb)
+				if d := got.at.Sub(released); d < 2*hb {
+					t.Errorf("Missed heartbeats reported %v after the connection writer let go; want at least %v", d, 2*hb)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("Missed heartbeats were not reported")
 			}
 			if test.pull {
-				if d := nextRequest().Sub(requested); d < hb {
-					t.Errorf("Second pull request sent %v after the initial one; want at least %v", d, hb)
+				if d := nextRequest().Sub(released); d < 2*hb {
+					t.Errorf("Second pull request sent %v after the connection writer let go; want at least %v", d, 2*hb)
 				}
 			}
 		})

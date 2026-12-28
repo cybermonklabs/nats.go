@@ -402,30 +402,6 @@ func newFetchConn(t *testing.T) (*Conn, *Subscription, <-chan fetchFrame) {
 	return nc, sub, frames
 }
 
-// awaitAtConnectionLock returns once a goroutine whose stack holds fn waits
-// for the connection lock.
-func awaitAtConnectionLock(t *testing.T, fn string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	stack := make([]byte, 64<<10)
-	for {
-		n := runtime.Stack(stack, true)
-		if n == len(stack) {
-			stack = make([]byte, 2*len(stack))
-			continue
-		}
-		for _, trace := range strings.Split(string(stack[:n]), "\n\n") {
-			if strings.Contains(trace, fn) && strings.Contains(trace, "(*RWMutex).Lock(") {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s did not wait for the connection lock within 5s", fn)
-		}
-		runtime.Gosched()
-	}
-}
-
 // TestLegacyFetchIgnoresAReconnectThatHeldItsRegistration checks that a legacy
 // fetch that starts while a reconnect holds the connection lock registers its
 // status listener after that reconnect. The reconnect's CONNECTED event then
