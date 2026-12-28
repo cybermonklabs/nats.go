@@ -157,7 +157,7 @@ Add tests to the existing test file for the code you're changing. Don't create a
 - **Options pattern** -- Connection options use functional options: `nats.Connect(url, nats.Name("myapp"), nats.MaxReconnects(5))`. JetStream and micro use similar patterns.
 - **No external dependencies in production** -- Only `klauspost/compress`, `nkeys`, `nuid` in `go.mod`. Test deps (protobuf, jwt, etc.) are isolated in `go_test.mod`. PRs adding dependencies are scrutinized heavily.
 - **PR titles** -- Start with a tag, then a short summary of the change: `[FIXED]` bug fix, `[ADDED]` new API or option, `[IMPROVED]` performance, docs, tests or internals, `[CHANGED]` something existing users will notice (behavior change, removal, Go version bump). For example: `[FIXED] Preserve options when following object links`. Commit subjects on `main` follow the same format.
-- **Sign-off required** -- `Signed-off-by` (DCO) in every commit (`git commit -s`) and in the PR description, under a legal name.
+- **Sign-off required** -- `Signed-off-by` (DCO) in every commit (`git commit -s`) and in the PR description, under a legal name, except where the scoped fork-local exception in `CONTRIBUTING.md` covers the contribution. Agents add no `Signed-off-by` of their own.
 - **US English spelling** -- Enforced by `misspell -locale US` in CI.
 - **Interface-driven design** -- JetStream and micro packages define interfaces (`JetStream`, `Stream`, `Consumer`, `Service`) with concrete unexported implementations.
 

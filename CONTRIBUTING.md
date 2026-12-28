@@ -58,6 +58,27 @@ description. Please note that we can only accept sign-offs under a legal name. N
 
 To perform a sign-off with `git`, use `git commit -s` (or `--signoff`).
 
+#### Scoped fork-local exception
+
+For covered agent-authored contributions in `cybermonklabs/nats.go` pull request #2, this fork does not require the certification or `Signed-off-by` lines described above.
+This exception covers only the unsigned agent contribution at `f6f2e00ba3512976807cfa50aa9798d81d681e63`, publication of the `CONTRIBUTING.md` and `CLAUDE.md` edits that add this exception, and later reviewed changes that implement, repair or test the following:
+
+- Bounded live payload and status reads.
+- Listener removal independent of the transport.
+- Removal of the earlier `StatusChanged` timing bundled in that contribution.
+- A scoped return mechanism at registration sites that need it, without globally advancing existing `StatusChanged` timing.
+- Repairs to client-library code affected by those changes.
+
+For the existing unsigned contribution, this exception waives only certification and sign-off. It does not approve its bundled `StatusChanged` timing.
+
+Agents add no `Signed-off-by` of their own.
+This exception does not authorize upstream submission, a tag, a release, a history rewrite or dependency adoption.
+The Apache-2.0 license and its notice, attribution and modified-file requirements remain unchanged.
+Preserve inherited genuine sign-offs.
+This exception makes no DCO certification.
+Do not invent a legal identity or add a person's sign-off on their behalf.
+The sign-off instructions above continue to apply to contributions outside this exception and to any upstream submission.
+
 ## Get help
 
 If you have questions about the contribution process, please start
