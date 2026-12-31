@@ -36,6 +36,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -43,6 +44,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nats-io/nkeys"
@@ -2549,6 +2551,172 @@ func TestClosedHandlerSetAfterAsyncSubClosed(t *testing.T) {
 				t.Fatal("Closed handler called after the close was reported")
 			case <-time.After(100 * time.Millisecond):
 			}
+		})
+	}
+}
+
+type subscriptionTestWriter func([]byte) (int, error)
+
+func (w subscriptionTestWriter) Write(p []byte) (int, error) {
+	return w(p)
+}
+
+func newSubscriptionTestConn() *Conn {
+	nc := &Conn{
+		Opts:   GetDefaultOptions(),
+		status: CONNECTED,
+		info:   ServerInfo{MaxPayload: 1024},
+		ps:     &parseState{},
+		bw:     &natsWriter{w: io.Discard, limit: 1},
+		ach:    &asyncCallbacksHandler{},
+	}
+	nc.ach.cond = sync.NewCond(&nc.ach.mu)
+	nc.setup()
+	return nc
+}
+
+func TestPendingDrainReplyBeforeConnectionClose(t *testing.T) {
+	const child = "NATS_TEST_PENDING_DRAIN_REPLY"
+	if os.Getenv(child) == "" {
+		// Flush pools timers. Keep the bubble's timers out of the rest of the suite.
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("Isolated reply test failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		nc := newSubscriptionTestConn()
+		defer nc.Close()
+		var sent bytes.Buffer
+		nc.bw.w = subscriptionTestWriter(func(p []byte) (int, error) {
+			if string(p) == pingProto {
+				go nc.processPong()
+			}
+			return sent.Write(p)
+		})
+		closed := nc.StatusChanged(CLOSED)
+
+		running := make(chan struct{})
+		reply := make(chan struct{})
+		release := sync.OnceFunc(func() { close(reply) })
+		defer release()
+		replied := make(chan error, 1)
+		sub, err := nc.QueueSubscribeWithPendingDrain("foo", "workers", func(m *Msg) {
+			close(running)
+			<-reply
+			replied <- m.Respond([]byte("ok"))
+		}, 1, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.parse([]byte("MSG foo 1 reply 1\r\nx\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		<-running
+
+		if err := nc.Drain(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !sub.IsValid() {
+			// A premature removal lets connection drain proceed while the reply is held.
+			<-closed
+		}
+		release()
+		if err := <-replied; err != nil {
+			t.Fatalf("Final callback could not reply during drain: %v", err)
+		}
+		<-closed
+		if !strings.Contains(sent.String(), "PUB reply 2\r\nok\r\n") {
+			t.Fatalf("Final reply missing from connection writes: %q", sent.String())
+		}
+	})
+}
+
+func TestPendingDrainFailedAutoUnsubscribePreservesQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nc := newSubscriptionTestConn()
+		defer nc.Close()
+		var delivered strings.Builder
+		running := make(chan struct{})
+		resume := make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		sub, err := nc.QueueSubscribeWithPendingDrain("foo", "workers", func(m *Msg) {
+			if string(m.Data) == "a" {
+				close(running)
+				<-resume
+			}
+			delivered.Write(m.Data)
+		}, 3, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		sub.SetClosedHandler(func(string) { close(done) })
+		if err := nc.parse([]byte("MSG foo 1 1\r\na\r\nMSG foo 1 1\r\nb\r\nMSG foo 1 1\r\nc\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		<-running
+
+		nc.Close()
+		// Resume the exact call AutoUnsubscribe makes after its initial open check.
+		if err := nc.unsubscribe(sub, 1, false); err != ErrConnectionClosed {
+			t.Fatalf("Expected ErrConnectionClosed, got %v", err)
+		}
+		release()
+		<-done
+		if got := delivered.String(); got != "abc" {
+			t.Fatalf("Callbacks after failed AutoUnsubscribe = %q, want %q", got, "abc")
+		}
+	})
+}
+
+func TestSubscribeNotifiesActiveAfterWritingSub(t *testing.T) {
+	for _, initial := range []int{1, 11} {
+		t.Run(fmt.Sprintf("%d_initial_events", initial), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				nc := newSubscriptionTestConn()
+				defer nc.Close()
+				listening := make(chan (<-chan SubStatus), 1)
+				expectActive := func(statuses <-chan SubStatus, i int) {
+					t.Helper()
+					select {
+					case status := <-statuses:
+						if status != SubscriptionActive {
+							t.Fatalf("Expected Active event %d, got %v", i, status)
+						}
+					default:
+						t.Fatalf("Missing Active event %d", i)
+					}
+				}
+				var statuses <-chan SubStatus
+				nc.bw.w = subscriptionTestWriter(func(p []byte) (int, error) {
+					if string(p) == "SUB foo  1\r\n" {
+						if err := nc.parse([]byte("MSG foo 1 1\r\nx\r\n")); err != nil {
+							return 0, err
+						}
+						statuses = <-listening
+						for i := range initial {
+							expectActive(statuses, i+1)
+						}
+					}
+					return len(p), nil
+				})
+				if _, err := nc.Subscribe("foo", func(m *Msg) {
+					filters := make([]SubStatus, initial)
+					for i := range filters {
+						filters[i] = SubscriptionActive
+					}
+					listening <- m.Sub.StatusChanged(filters...)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				expectActive(statuses, initial+1)
+			})
 		})
 	}
 }

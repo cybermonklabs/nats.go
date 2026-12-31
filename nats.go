@@ -793,6 +793,9 @@ type Subscription struct {
 	pMsgsLimit  int
 	pBytesLimit int
 	dropped     int
+
+	drainPending    bool
+	callbackRunning bool
 }
 
 // Status represents the state of the connection.
@@ -4001,6 +4004,8 @@ func (nc *Conn) waitForMsgs(s *Subscription) {
 			if s.jsi != nil && s.jsi.resetPending {
 				s.tryResetOrderedConsumer()
 			}
+		} else if s.callbackRunning {
+			s.callbackRunning = false
 		}
 
 		if s.pHead == nil && !s.closed {
@@ -4020,13 +4025,20 @@ func (nc *Conn) waitForMsgs(s *Subscription) {
 				}
 				continue
 			}
-			msgLen = m.pendingSize()
+			if s.drainPending {
+				s.pMsgs--
+				s.pBytes -= m.pendingSize()
+				m.next = nil
+				s.callbackRunning = true
+			} else {
+				msgLen = m.pendingSize()
+			}
 		}
 		mcb := s.mcb
 		max = s.max
-		closed = s.closed
+		closed = s.closed && (!s.drainPending || m == nil)
 		var fcReply string
-		if !s.closed {
+		if !closed {
 			s.delivered++
 			delivered = s.delivered
 			if s.jsi != nil {
@@ -4058,6 +4070,7 @@ func (nc *Conn) waitForMsgs(s *Subscription) {
 	}
 	// Check for barrier messages
 	s.mu.Lock()
+	s.callbackRunning = false
 	for m := s.pHead; m != nil; m = s.pHead {
 		if m.barrier != nil {
 			s.mu.Unlock()
@@ -5113,7 +5126,7 @@ func (nc *Conn) createNewRequestAndSend(subj string, hdr, data []byte) (chan *Ms
 		// Create the response subscription we will use for all new style responses.
 		// This will be on an _INBOX with an additional terminal token. The subscription
 		// will be on a wildcard.
-		s, err := nc.subscribeLocked(nc.respSub, _EMPTY_, nc.respHandler, nil, nil, false, nil)
+		s, err := nc.subscribeLocked(nc.respSub, _EMPTY_, nc.respHandler, nil, nil, false, nil, nil)
 		if err != nil {
 			nc.mu.Unlock()
 			return nil, token, err
@@ -5368,6 +5381,29 @@ func (nc *Conn) QueueSubscribe(subj, queue string, cb MsgHandler) (*Subscription
 	return nc.subscribe(subj, queue, cb, nil, nil, false, nil)
 }
 
+type pendingDrainLimits struct {
+	msgs, bytes int
+}
+
+// QueueSubscribeWithPendingDrain registers an asynchronous queue subscription with limits
+// in place before it can receive a message. The limits count messages waiting to be
+// delivered and include encoded headers in the byte count. As with SetPendingLimits,
+// a negative limit is unlimited and zero is invalid.
+// After the connection closes or the subscription is removed, the callback still
+// receives the queued messages in order before the subscription's closed handler runs.
+// A successful AutoUnsubscribe still limits total delivery.
+func (nc *Conn) QueueSubscribeWithPendingDrain(subj, queue string, cb MsgHandler, msgLimit, bytesLimit int) (*Subscription, error) {
+	if nc == nil {
+		return nil, ErrInvalidConnection
+	}
+	if msgLimit == 0 || bytesLimit == 0 {
+		return nil, ErrInvalidArg
+	}
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	return nc.subscribeLocked(subj, queue, cb, nil, nil, false, nil, &pendingDrainLimits{msgLimit, bytesLimit})
+}
+
 // QueueSubscribeSync creates a synchronous queue subscriber on the given
 // subject. All subscribers with the same queue name will form the queue
 // group and only one member of the group will be selected to receive any
@@ -5418,10 +5454,10 @@ func (nc *Conn) subscribe(subj, queue string, cb MsgHandler, ch chan *Msg, errCh
 	}
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
-	return nc.subscribeLocked(subj, queue, cb, ch, errCh, isSync, js)
+	return nc.subscribeLocked(subj, queue, cb, ch, errCh, isSync, js, nil)
 }
 
-func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg, errCh chan (error), isSync bool, js *jsSub) (*Subscription, error) {
+func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg, errCh chan (error), isSync bool, js *jsSub, limits *pendingDrainLimits) (*Subscription, error) {
 	if nc == nil {
 		return nil, ErrInvalidConnection
 	}
@@ -5458,6 +5494,12 @@ func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg,
 		sub.pMsgsLimit = DefaultSubPendingMsgsLimit
 	}
 	sub.pBytesLimit = DefaultSubPendingBytesLimit
+	if limits != nil {
+		sub.drainPending = true
+		sub.pMsgsLimit = limits.msgs
+		sub.pBytesLimit = limits.bytes
+		sub.changeSubStatus(SubscriptionActive)
+	}
 
 	// If we have an async callback, start up a sub specific
 	// Go routine to deliver the messages.
@@ -5494,7 +5536,11 @@ func (nc *Conn) subscribeLocked(subj, queue string, cb MsgHandler, ch chan *Msg,
 		nc.kickFlusher()
 	}
 
-	sub.changeSubStatus(SubscriptionActive)
+	if limits == nil {
+		sub.mu.Lock()
+		sub.changeSubStatus(SubscriptionActive)
+		sub.mu.Unlock()
+	}
 	return sub, nil
 }
 
@@ -5630,7 +5676,8 @@ func (s *Subscription) StatusChanged(statuses ...SubStatus) <-chan SubStatus {
 	if len(statuses) == 0 {
 		statuses = []SubStatus{SubscriptionActive, SubscriptionDraining, SubscriptionClosed, SubscriptionSlowConsumer}
 	}
-	ch := make(chan SubStatus, 10)
+	// Initial events must fit before the caller can receive them.
+	ch := make(chan SubStatus, max(10, len(statuses)))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -5758,6 +5805,7 @@ func (nc *Conn) checkDrained(sub *Subscription) {
 	dc := sub.jsi != nil && sub.jsi.dc
 	sub.mu.Unlock()
 
+	// The opt-in queue removes messages from pending counts before invoking their callbacks.
 	// Once we are here we just wait for Pending to reach 0 or
 	// any other state to exit this go routine.
 	for {
@@ -5770,10 +5818,10 @@ func (nc *Conn) checkDrained(sub *Subscription) {
 		sub.mu.Lock()
 		conn := sub.conn
 		closed := sub.closed
-		pMsgs := sub.pMsgs
+		drained := sub.pMsgs == 0 && !sub.callbackRunning
 		sub.mu.Unlock()
 
-		if conn == nil || closed || pMsgs == 0 {
+		if conn == nil || closed || drained {
 			nc.mu.Lock()
 			nc.removeSub(sub)
 			nc.mu.Unlock()
@@ -5831,17 +5879,22 @@ func (s *Subscription) SetClosedHandler(handler func(subject string)) {
 	}
 }
 
+func (s *Subscription) setAutoUnsubscribeMax(max int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.max = uint64(max)
+	if s.delivered < s.max {
+		return strconv.Itoa(max)
+	}
+	return _EMPTY_
+}
+
 // unsubscribe performs the low level unsubscribe to the server.
 // Use Subscription.Unsubscribe()
 func (nc *Conn) unsubscribe(sub *Subscription, max int, drainMode bool) error {
 	var maxStr string
-	if max > 0 {
-		sub.mu.Lock()
-		sub.max = uint64(max)
-		if sub.delivered < sub.max {
-			maxStr = strconv.Itoa(max)
-		}
-		sub.mu.Unlock()
+	if max > 0 && !sub.drainPending {
+		maxStr = sub.setAutoUnsubscribeMax(max)
 	}
 
 	nc.mu.Lock()
@@ -5858,6 +5911,10 @@ func (nc *Conn) unsubscribe(sub *Subscription, max int, drainMode bool) error {
 	// Already unsubscribed
 	if s == nil {
 		return nil
+	}
+	if max > 0 && s.drainPending {
+		// A close or unsubscribe that won the connection lock must leave the queue intact.
+		maxStr = s.setAutoUnsubscribeMax(max)
 	}
 
 	if maxStr == _EMPTY_ && !drainMode {
@@ -6254,16 +6311,31 @@ func (s *Subscription) Delivered() (int64, error) {
 // This will correspond to messages dropped by violations of PendingLimits. If
 // the server declares the connection a SlowConsumer, this number may not be
 // valid.
+// The final count remains readable for QueueSubscribeWithPendingDrain subscriptions.
 func (s *Subscription) Dropped() (int, error) {
 	if s == nil {
 		return -1, ErrBadSubscription
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.conn == nil || s.closed {
+	if s.conn == nil || (s.closed && !s.drainPending) {
 		return -1, ErrBadSubscription
 	}
 	return s.dropped, nil
+}
+
+// PermissionError reports a refusal of this subscription on the current connection
+// when PermissionErrOnSubscribe is enabled. It does not consume a message or an error.
+func (s *Subscription) PermissionError() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil || s.closed || !s.conn.Opts.PermissionErrOnSubscribe {
+		return nil
+	}
+	return s.permissionsErr
 }
 
 // Respond allows a convenient way to respond to requests in service based subscriptions.
